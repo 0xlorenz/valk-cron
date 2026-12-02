@@ -9,7 +9,7 @@ Requires Valk 0.10.0 or newer.
 ## Install
 
 ```
-vman install github.com/zikue/valk-cron
+vman install github.com/0xlorenz/valk-cron
 ```
 
 ## Example
