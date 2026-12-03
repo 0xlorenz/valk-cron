@@ -219,3 +219,153 @@ test "scheduler pause and resume handle missing and removed jobs" {
     job.resume()
     assert(!isset(job.next_run()))
 }
+
+test "scheduler get, remove, pause and resume ignore empty name with unnamed jobs" {
+    let scheduler = cron.Scheduler.new(time.utc())
+    let anon1 = scheduler.add("0 0 1 1 *", fn() {}) !!
+    let anon2 = scheduler.add("0 0 1 2 *", fn() {}) !!
+    let named = scheduler.add("0 0 1 3 *", fn() {}, "named") !!
+
+    assert(!isset(scheduler.get("")))
+    assert(!scheduler.remove(""))
+    assert(!scheduler.pause(""))
+    assert(!scheduler.resume(""))
+
+    assert(!anon1.is_removed() && !anon1.is_paused())
+    assert(!anon2.is_removed() && !anon2.is_paused())
+    assert(scheduler.count() == 3)
+    assert(isset(scheduler.get("named")))
+    assert(!named.is_removed())
+}
+
+test "add_schedule, per-job zones, introspection, pause_all, resume_all and clear" {
+    let utc = time.utc()
+    let tokyo = time.zone("Asia/Tokyo") !!
+    let ny = time.zone("America/New_York") !!
+    let scheduler = cron.Scheduler.new(utc)
+
+    assert(!scheduler.is_running())
+    assert(scheduler.count() == 0)
+    assert(scheduler.jobs().length == 0)
+    assert(!isset(scheduler.next_run()))
+
+    let sched_a = cron.parse("0 0 1 1 *") !!
+    let sched_b = cron.parse("*/5 * * * *") !!
+    let job_a = scheduler.add_schedule(sched_a, fn() {}, "tokyo_job", tokyo) !!
+    let job_b = scheduler.add("*/5 * * * *", fn() {}, "ny_job", ny) !!
+    let job_c = scheduler.add_schedule(sched_b, fn() {}) !!
+
+    assert(job_a.zone.name == "Asia/Tokyo")
+    assert(job_b.zone.name == "America/New_York")
+    assert(job_c.zone.name == "UTC")
+    assert(scheduler.count() == 3)
+    assert(scheduler.jobs().length == 3)
+
+    // Duplicate name rejected on add_schedule too
+    let dup = false
+    scheduler.add_schedule(sched_a, fn() {}, "tokyo_job") ! {
+        assert(E is .exists)
+        dup = true
+    }
+    assert(dup)
+
+    let next_a = job_a.next_run() ?? panic("no next_a")
+    let next_b = job_b.next_run() ?? panic("no next_b")
+    assert(next_a.zone().name == "Asia/Tokyo")
+    assert(next_b.zone().name == "America/New_York")
+
+    // scheduler.next_run() returns earliest next run across all jobs
+    let soonest = scheduler.next_run() ?? panic("no soonest")
+    assert(soonest.unix_seconds() <= next_a.unix_seconds())
+    assert(soonest.unix_seconds() <= next_b.unix_seconds())
+
+    // pause_all & resume_all
+    scheduler.pause_all()
+    assert(job_a.is_paused() && job_b.is_paused() && job_c.is_paused())
+    assert(!isset(scheduler.next_run()))
+
+    scheduler.resume_all()
+    assert(!job_a.is_paused() && !job_b.is_paused() && !job_c.is_paused())
+    assert(isset(scheduler.next_run()))
+
+    // Eager cleanup on remove while stopped
+    assert(scheduler.remove("tokyo_job"))
+    assert(job_a.is_removed())
+    assert(!job_b.is_removed())
+    assert(scheduler.count() == 2)
+    assert(scheduler.jobs().length == 2)
+
+    // clear removes everything cleanly
+    scheduler.clear()
+    assert(scheduler.count() == 0)
+    assert(scheduler.jobs().length == 0)
+    assert(!isset(scheduler.next_run()))
+    assert(job_b.is_removed() && job_c.is_removed())
+    assert(!isset(scheduler.get("ny_job")))
+}
+
+test "job last_run, trigger, reschedule and scheduler is_running" {
+    let tokyo = time.zone("Asia/Tokyo") !!
+    let scheduler = cron.Scheduler.new(time.utc())
+    let stats = Stats {}
+    let job = scheduler.add("0 0 1 1 *", fn() { track(stats, 200) }, "manual", tokyo) !!
+
+    assert(!isset(job.last_run()))
+    assert(!job.is_removed())
+
+    // Pause job, then trigger manually while scheduler runs
+    job.pause()
+    let stop: atomic sync.CancelToken = sync.CancelToken.new() !!
+    let running = co scheduler.run(stop)
+    time.sleep_ms(30)
+    assert(scheduler.is_running())
+
+    // First trigger starts immediately; second trigger while busy skips when overlap == false
+    assert(job.trigger())
+    time.sleep_ms(30)
+    assert(job.is_running())
+    assert(!job.trigger())
+    assert(job.skipped == 1)
+
+    // Wait for first manual run to finish
+    time.sleep_ms(260)
+    assert(stats.runs == 1 && stats.finished == 1)
+    let lr = job.last_run() ?? panic("missing last_run")
+    assert(lr.zone().name == "Asia/Tokyo")
+
+    // Invalid reschedule fails without modifying job
+    let bad_resched = false
+    job.reschedule("invalid expr") ! {
+        assert(E is .syntax)
+        bad_resched = true
+    }
+    assert(bad_resched)
+    assert(job.schedule.expression == "0 0 1 1 *")
+
+    // Reschedule while paused updates schedule without unpausing
+    job.reschedule("* * * * * *") !!
+    assert(job.schedule.expression == "* * * * * *")
+    assert(job.is_paused())
+    assert(!isset(job.next_run()))
+
+    // Resume: now fires every second
+    job.resume()
+    time.sleep_ms(1400)
+    assert(stats.runs >= 2)
+
+    // Reschedule via reschedule_to back to yearly stops firing
+    let yearly = cron.parse("@yearly") !!
+    job.reschedule_to(yearly)
+    let count_after = stats.runs
+    time.sleep_ms(1200)
+    assert(stats.runs == count_after)
+
+    // Removed job cannot trigger
+    job.remove()
+    assert(job.is_removed())
+    assert(!job.trigger())
+
+    stop.cancel()
+    await running !!
+    assert(!scheduler.is_running())
+}

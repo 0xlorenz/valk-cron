@@ -1,13 +1,14 @@
 use cron
 use valk.time
 
-// Times chained `next` calls per expression, in UTC and in a zone with daylight saving time
+// Times chained `next`, `next_unix`, `next_unix_batch`, `parse`, `parse_bytes`, and `is_valid`
 fn main() {
     let expressions = Array[String]{ "*/5 * * * *", "0 9 * * MON-FRI", "30 2 L * *", "0 0 * * L5", "0 0 29 2 *", "*/10 * * * * *" }
     let zones = Array[String]{ "UTC", "Europe/Amsterdam" }
     let count: uint = 200_000
     each zones as name {
         let zone = time.zone(name) !!
+        let z_opt: ?time.Zone = name == "UTC" ? null : zone
         each expressions as expression {
             let schedule = cron.parse(expression) !!
             let start = time.DateTime.new_in(zone, 2026, 1, 1) !!
@@ -20,14 +21,60 @@ fn main() {
                 i++
             }
             let ns = (time.mono_ns() - started) / count
-            println(name + " \"" + expression + "\": " + ns + " ns per next, last " + at.format("Y-m-d"))
+
+            let start_s = start.unix_seconds()
+            let cur_s = start_s
+            started = time.mono_ns()
+            i = 0
+            while i < count {
+                cur_s = schedule.next_unix(cur_s, z_opt) ?? start_s
+                i++
+            }
+            let unix_ns = (time.mono_ns() - started) / count
+
+            let buf = [int]{ 0 x 256 }
+            cur_s = start_s
+            started = time.mono_ns()
+            let produced: uint = 0
+            while produced < count {
+                let n = schedule.next_unix_batch(cur_s, buf, z_opt)
+                if n == 0 {
+                    cur_s = start_s
+                } else {
+                    cur_s = buf[n - 1]
+                    produced += n
+                }
+            }
+            let batch_ns = (time.mono_ns() - started) / produced
+
+            println(name + " \"" + expression + "\": next " + ns + " ns, next_unix " + unix_ns + " ns, next_unix_batch " + batch_ns + " ns")
         }
     }
+
+    let sample = "0 9-17/2 1,15,L * MON-FRI"
     let started = time.mono_ns()
     let i: uint = 0
     while i < count {
-        cron.parse("0 9-17/2 1,15,L * MON-FRI") !!
+        cron.parse(sample) !!
         i++
     }
     println("parse: " + (time.mono_ns() - started) / count + " ns")
+
+    let sample_bytes = sample.view()
+    started = time.mono_ns()
+    i = 0
+    while i < count {
+        cron.parse_bytes(sample_bytes) !!
+        i++
+    }
+    println("parse_bytes: " + (time.mono_ns() - started) / count + " ns")
+
+    started = time.mono_ns()
+    i = 0
+    let ok_count: uint = 0
+    while i < count {
+        if cron.is_valid(sample_bytes) : ok_count++
+        i++
+    }
+    println("is_valid: " + (time.mono_ns() - started) / count + " ns (ok=" + ok_count + ")")
 }

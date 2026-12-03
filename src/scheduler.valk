@@ -13,15 +13,17 @@ value MAX_WAIT_MS (60_000)
 /// scheduler.run(stop) ! panic("init")
 /// ```
 ///
-/// Times follow the scheduler's zone, the local one unless another is given. Each run is
-/// due at a time the schedule gives, not a fixed interval after the previous run, so the runs
-/// do not drift. A job whose previous run is still busy when it is due again skips that run,
-/// unless its `overlap` is set. Use a scheduler from one thread; a job that does heavy work
-/// can start a thread of its own.
+/// Times follow each job's zone, defaulting to the scheduler's zone (the local one unless
+/// another is given). Each run is due at a time the schedule gives, not a fixed interval after
+/// the previous run, so the runs do not drift. A job whose previous run is still busy when it
+/// is due again skips that run, unless its `overlap` is set. Use a scheduler from one thread; a
+/// job that does heavy work can start a thread of its own.
 + class Scheduler {
-    /// The zone the schedules are read in.
+    /// The default zone the schedules are read in.
     ~ zone: time.Zone
-    jobs: Array[Job] (.{})
+    job_list: Array[Job] (.{})
+    named: HashMap[String, Job] (HashMap[String, Job].new())
+    job_count: uint (0)
     wake: ?atomic sync.Channel[bool] (null)
     busy: uint (0)
 
@@ -32,26 +34,76 @@ value MAX_WAIT_MS (60_000)
 
     /// Adds a job that calls `callback` at the times of `expression` (see `cron.parse`).
     ///
-    /// Jobs can be added before and while the scheduler runs. A `name` lets `remove` and `get`
-    /// find the job; throws `exists` when another job has it, and the errors of `parse`.
-    + fn add(expression: String, callback: fn()(), name: String ("")) Job !Error {
+    /// Jobs can be added before and while the scheduler runs. A `name` lets `remove`, `pause`,
+    /// `resume` and `get` find the job in O(1); throws `exists` when another job has it, and
+    /// the errors of `parse`. Pass `zone` to override the scheduler's default time zone for this
+    /// job.
+    + fn add(expression: String, callback: fn()(), name: String (""), zone: ?time.Zone (null)) Job !Error {
         let schedule = parse(expression) !>
-        if name.length > 0 && isset(this.get(name)) {
+        return this.add_schedule(schedule, callback, name, zone) !>
+    }
+
+    /// Adds a job using an already-parsed `Schedule` without re-parsing an expression.
+    ///
+    /// Throws `exists` when `name` is non-empty and another active job already has that name.
+    /// Pass `zone` to override the scheduler's default time zone for this job.
+    + fn add_schedule(schedule: Schedule, callback: fn()(), name: String (""), zone: ?time.Zone (null)) Job !Error {
+        if name.length > 0 && this.named.has(name) {
             throw .exists("A job named \"" + name + "\" already exists")
         }
-        let job = Job { name: name, schedule: schedule, callback: callback, scheduler: this }
-        job.due = schedule.next_instant(now_seconds() + 1, this.zone)
-        this.jobs.append(job)
+        let job_zone = zone ?? this.zone
+        let job = Job { name: name, schedule: schedule, zone: job_zone, callback: callback, scheduler: this }
+        job.due = schedule.next_instant(now_seconds() + 1, job_zone)
+        this.job_list.append(job)
+        this.job_count++
+        if name.length > 0 : this.named.set(name, job)
         this.poke()
         return job
     }
 
-    /// Returns the job called `name`, or `null`.
+    /// Returns the job called `name`, or `null`. Always returns `null` for an empty `name`.
     + fn get(name: String) ?Job {
-        each this.jobs as job {
-            if job.name == name && !job.removed : return job
+        if name.length == 0 : return null
+        let job = this.named.get(name) ! return null
+        if job.removed : return null
+        return job
+    }
+
+    /// Returns a snapshot array of all active (non-removed) jobs in this scheduler.
+    + fn jobs() Array[Job] {
+        let list = Array[Job]{}
+        each this.job_list as job {
+            if !job.removed : list.append(job)
         }
-        return null
+        return list
+    }
+
+    /// Returns the number of active (non-removed) jobs in this scheduler.
+    + fn count() uint {
+        return this.job_count
+    }
+
+    /// Returns whether `run` is currently active on this scheduler.
+    + fn is_running() bool {
+        return isset(this.wake)
+    }
+
+    /// Returns the earliest next scheduled run across all active, unpaused jobs (in that job's
+    /// zone), or `null` when no job has a future run.
+    + fn next_run() ?time.DateTime {
+        let best_due: ?int = null
+        let best_job: ?Job = null
+        each this.job_list as job {
+            if job.removed || job.paused : continue
+            let due = job.due
+            if !isset(due) : continue
+            if !isset(best_due) || due < best_due {
+                best_due = due
+                best_job = job
+            }
+        }
+        if !isset(best_due) || !isset(best_job) : return null
+        return to_datetime(best_due, best_job.zone)
     }
 
     /// Removes the job called `name`; returns false when there is none. A run in progress
@@ -80,6 +132,36 @@ value MAX_WAIT_MS (60_000)
         return true
     }
 
+    /// Pauses all active jobs. Runs in progress finish.
+    + fn pause_all() {
+        each this.job_list as job {
+            if !job.removed : job.pause()
+        }
+    }
+
+    /// Resumes all paused active jobs without replaying missed runs.
+    + fn resume_all() {
+        each this.job_list as job {
+            if !job.removed : job.resume()
+        }
+    }
+
+    /// Removes all jobs from the scheduler. Runs in progress finish.
+    + fn clear() {
+        each this.job_list as job {
+            job.removed = true
+            job.paused = false
+            job.due = null
+        }
+        this.named.clear()
+        this.job_count = 0
+        if !this.is_running() {
+            this.job_list.clear()
+        } else {
+            this.poke()
+        }
+    }
+
     /// Runs the jobs until `stop` is cancelled, then waits for the runs in progress to finish.
     ///
     /// Called from a coroutine it only suspends that coroutine; called outside one it runs the
@@ -97,17 +179,28 @@ value MAX_WAIT_MS (60_000)
         this.wake = wake
         // Runs count from now, not from when the jobs were added
         let start = now_seconds() + 1
-        each this.jobs as job {
-            if !job.paused : job.due = job.schedule.next_instant(start, this.zone)
+        each this.job_list as job {
+            if !job.removed && !job.paused : job.due = job.schedule.next_instant(start, job.zone)
         }
+        let prev_now = time.unix_us().to(int)
         while !stop.is_cancelled() {
             let now = time.unix_us().to(int)
+            if now < prev_now {
+                // System clock jumped backwards: recompute due times for active jobs from `now`
+                let recompute_from = floor_div(now, 1_000_000) + 1
+                each this.job_list as job {
+                    if !job.removed && !job.paused {
+                        job.due = job.schedule.next_instant(recompute_from, job.zone)
+                    }
+                }
+            }
+            prev_now = now
             let soonest: int = now + MAX_WAIT_MS * 1000
             let i: uint = 0
-            while i < this.jobs.length {
-                let job = this.jobs[i]
+            while i < this.job_list.length {
+                let job = this.job_list[i]
                 if job.removed {
-                    this.jobs.remove(i)
+                    this.job_list.remove(i)
                     job.due = null
                     continue
                 }
@@ -117,13 +210,23 @@ value MAX_WAIT_MS (60_000)
                 }
                 let due = job.due
                 if !isset(due) {
-                    this.jobs.remove(i)
+                    i++
                     continue
                 }
                 let at = due
                 if at * 1_000_000 <= now {
                     this.fire(job, at, now)
-                    at = job.due ?? at
+                    if job.removed {
+                        this.job_list.remove(i)
+                        job.due = null
+                        continue
+                    }
+                    let next_due = job.due
+                    if job.paused || !isset(next_due) {
+                        i++
+                        continue
+                    }
+                    at = next_due
                 }
                 if at * 1_000_000 < soonest : soonest = at * 1_000_000
                 i++
@@ -135,14 +238,15 @@ value MAX_WAIT_MS (60_000)
             }
         }
         while this.busy > 0 : wake.recv() _
+        this.compact_removed()
         this.wake = null
     }
 
     fn fire(job: Job, at: int, now: int) {
         let now_s = floor_div(now, 1_000_000)
-        let next = job.schedule.next_instant(at + 1, this.zone)
+        let next = job.schedule.next_instant(at + 1, job.zone)
         // Behind by more than one run: the missed ones are dropped
-        if isset(next) && next <= now_s : next = job.schedule.next_instant(now_s + 1, this.zone)
+        if isset(next) && next <= now_s : next = job.schedule.next_instant(now_s + 1, job.zone)
         job.due = next
         if job.active > 0 && !job.overlap {
             job.skipped++
@@ -155,11 +259,33 @@ value MAX_WAIT_MS (60_000)
 
     fn execute(job: Job) {
         job.runs++
+        job.last_run_unix = now_seconds()
         let callback = job.callback
         callback()
         job.active--
         this.busy--
         this.poke()
+    }
+
+    fn on_remove(job: Job) {
+        if job.name.length > 0 : this.named.remove(job.name)
+        if this.job_count > 0 : this.job_count--
+        if !this.is_running() {
+            this.compact_removed()
+        } else {
+            this.poke()
+        }
+    }
+
+    fn compact_removed() {
+        let i: uint = 0
+        while i < this.job_list.length {
+            if this.job_list[i].removed {
+                this.job_list.remove(i)
+                continue
+            }
+            i++
+        }
     }
 
     fn poke() {
@@ -168,12 +294,14 @@ value MAX_WAIT_MS (60_000)
     }
 }
 
-/// A job of a `Scheduler`, from `Scheduler.add`.
+/// A job of a `Scheduler`, from `Scheduler.add` or `Scheduler.add_schedule`.
 + class Job {
     /// The name given to `add`, or an empty string.
     ~ name: String
     /// The schedule the job runs on.
     ~ schedule: Schedule
+    /// The time zone this job's schedule is evaluated in.
+    ~ zone: time.Zone
     /// Whether a run may start while the previous one is still busy. Off by default: such a
     /// run is skipped and counted in `skipped`.
     + overlap: bool (false)
@@ -187,15 +315,25 @@ value MAX_WAIT_MS (60_000)
     scheduler: Scheduler
     // The next run in Unix seconds, null when there is none
     due: ?int (null)
+    // The start time of the most recent run in Unix seconds, null if never run
+    last_run_unix: ?int (null)
     active: uint (0)
     removed: bool (false)
 
-    /// Returns when the job runs next, in the scheduler's zone; `null` once it was removed,
+    /// Returns when the job runs next, in the job's zone; `null` once it was removed,
     /// while paused, or when its schedule has no more times.
     + fn next_run() ?time.DateTime {
         let due = this.due
         if this.removed || this.paused || !isset(due) : return null
-        return to_datetime(due, this.scheduler.zone)
+        return to_datetime(due, this.zone)
+    }
+
+    /// Returns when the job last started running, in the job's zone, or `null` if it has not
+    /// started yet.
+    + fn last_run() ?time.DateTime {
+        let last = this.last_run_unix
+        if !isset(last) : return null
+        return to_datetime(last, this.zone)
     }
 
     /// Returns whether a run of the job is in progress.
@@ -206,6 +344,11 @@ value MAX_WAIT_MS (60_000)
     /// Returns whether the job is currently paused.
     + fn is_paused() bool {
         return this.paused
+    }
+
+    /// Returns whether the job has been removed from its scheduler.
+    + fn is_removed() bool {
+        return this.removed
     }
 
     /// Pauses the job so no new runs start until `resume` is called. A run in progress finishes.
@@ -220,15 +363,50 @@ value MAX_WAIT_MS (60_000)
     + fn resume() {
         if !this.paused || this.removed : return
         this.paused = false
-        this.due = this.schedule.next_instant(now_seconds() + 1, this.scheduler.zone)
+        this.due = this.schedule.next_instant(now_seconds() + 1, this.zone)
+        this.scheduler.poke()
+    }
+
+    /// Triggers an immediate manual run of the job in a coroutine, respecting `overlap`.
+    ///
+    /// Returns `true` if a run started, or `false` if the job was removed or skipped because a
+    /// previous run is still active with `overlap == false`. Does not alter the job's next
+    /// scheduled run or paused state.
+    + fn trigger() bool {
+        if this.removed : return false
+        if this.active > 0 && !this.overlap {
+            this.skipped++
+            return false
+        }
+        this.active++
+        this.scheduler.busy++
+        co this.scheduler.execute(this)
+        return true
+    }
+
+    /// Replaces the job's schedule with a newly parsed `expression` and recomputes its next run.
+    ///
+    /// Throws the errors of `cron.parse` without modifying the job if `expression` is invalid.
+    + fn reschedule(expression: String) !Error {
+        let next_schedule = parse(expression) !>
+        this.reschedule_to(next_schedule)
+    }
+
+    /// Replaces the job's schedule with an already-parsed `Schedule` and recomputes its next run.
+    + fn reschedule_to(schedule: Schedule) {
+        this.schedule = schedule
+        if this.removed || this.paused : return
+        this.due = this.schedule.next_instant(now_seconds() + 1, this.zone)
         this.scheduler.poke()
     }
 
     /// Removes the job from its scheduler. A run in progress finishes.
     + fn remove() {
+        if this.removed : return
         this.removed = true
         this.paused = false
-        this.scheduler.poke()
+        this.due = null
+        this.scheduler.on_remove(this)
     }
 }
 

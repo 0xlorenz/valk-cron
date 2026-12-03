@@ -1,0 +1,319 @@
+use cron
+use valk.time
+
+test "day-of-week stepped single values do not alias Sunday" {
+    // 2026-10-04 is Sunday, 10-05 Mon, 10-06 Tue, 10-07 Wed, 10-08 Thu, 10-09 Fri, 10-10 Sat, 10-11 Sun
+    assert(check(nexts("0 9 * * 1/2", "2026-10-04T00:00:00Z", 4), "2026-10-05 09:00:00 +00:00 2026-10-07 09:00:00 +00:00 2026-10-09 09:00:00 +00:00 2026-10-12 09:00:00 +00:00"))
+    assert(check(nexts("0 9 * * 3/2", "2026-10-04T00:00:00Z", 3), "2026-10-07 09:00:00 +00:00 2026-10-09 09:00:00 +00:00 2026-10-14 09:00:00 +00:00"))
+    assert(check(nexts("0 9 * * 5/2", "2026-10-04T00:00:00Z", 2), "2026-10-09 09:00:00 +00:00 2026-10-16 09:00:00 +00:00"))
+    assert(check(nexts("0 9 * * 6/2", "2026-10-04T00:00:00Z", 2), "2026-10-10 09:00:00 +00:00 2026-10-17 09:00:00 +00:00"))
+    // 7/2 normalizes Sunday=7 to 0 and steps across the week: Sun, Tue, Thu, Sat
+    assert(check(nexts("0 9 * * 7/2", "2026-10-03T12:00:00Z", 4), "2026-10-04 09:00:00 +00:00 2026-10-06 09:00:00 +00:00 2026-10-08 09:00:00 +00:00 2026-10-10 09:00:00 +00:00"))
+    assert(check(nexts("0 9 * * MON/2", "2026-10-04T00:00:00Z", 4), "2026-10-05 09:00:00 +00:00 2026-10-07 09:00:00 +00:00 2026-10-09 09:00:00 +00:00 2026-10-12 09:00:00 +00:00"))
+    // Explicit a-7 ranges preserve Sunday=7
+    assert(check(nexts("0 9 * * 1-7/2", "2026-10-04T12:00:00Z", 4), "2026-10-05 09:00:00 +00:00 2026-10-07 09:00:00 +00:00 2026-10-09 09:00:00 +00:00 2026-10-11 09:00:00 +00:00"))
+    assert(check(nexts("0 9 * * 5-7/2", "2026-10-01T00:00:00Z", 2), "2026-10-02 09:00:00 +00:00 2026-10-04 09:00:00 +00:00"))
+    assert(check(nexts("0 9 * * 7-2", "2026-10-03T12:00:00Z", 4), "2026-10-04 09:00:00 +00:00 2026-10-05 09:00:00 +00:00 2026-10-06 09:00:00 +00:00 2026-10-11 09:00:00 +00:00"))
+}
+
+test "named last weekday and line-ending whitespace" {
+    assert(check(nexts("0 0 * * FRIL", "2026-10-01T00:00:00Z", 2), "2026-10-30 00:00:00 +00:00 2026-11-27 00:00:00 +00:00"))
+    assert(check(nexts("0 0 * * LFRI", "2026-10-01T00:00:00Z", 2), "2026-10-30 00:00:00 +00:00 2026-11-27 00:00:00 +00:00"))
+    assert(check(nexts("0 0 * * monl", "2026-10-01T00:00:00Z", 2), "2026-10-26 00:00:00 +00:00 2026-11-30 00:00:00 +00:00"))
+    assert(check(nexts("0 0 * * lmon", "2026-10-01T00:00:00Z", 2), "2026-10-26 00:00:00 +00:00 2026-11-30 00:00:00 +00:00"))
+    assert(check(nexts("0 0 * * 7L", "2026-10-01T00:00:00Z", 2), "2026-10-25 00:00:00 +00:00 2026-11-29 00:00:00 +00:00"))
+    assert(check(nexts("0 0 * * L7", "2026-10-01T00:00:00Z", 2), "2026-10-25 00:00:00 +00:00 2026-11-29 00:00:00 +00:00"))
+
+    // Crontab line endings and whitespace
+    assert(check(nexts("0 9 * * MON-FRI\n", "2026-10-02T12:00:00Z", 1), "2026-10-05 09:00:00 +00:00"))
+    assert(check(nexts("0 9 * * MON-FRI\r\n", "2026-10-02T12:00:00Z", 1), "2026-10-05 09:00:00 +00:00"))
+    assert(check(nexts("\r\n\t@daily\r\n", "2026-10-04T00:00:00Z", 1), "2026-10-05 00:00:00 +00:00"))
+}
+
+test "parse DoS limits and error truncation" {
+    // Exact 1024-byte expression succeeds
+    let exact = " ".repeat(1015) + "* * * * *"
+    assert(exact.length == 1024)
+    assert(cron.is_valid(exact.view()))
+    let s = cron.parse(exact) !!
+    assert(s.expression.length == 1024)
+
+    // 1025-byte expression is rejected and error message is truncated
+    let too_long = " ".repeat(1016) + "* * * * *"
+    assert(too_long.length == 1025)
+    assert(!cron.is_valid(too_long.view()))
+    let got_error = false
+    cron.parse(too_long) ! {
+        assert(E is .syntax)
+        assert(E.message.contains("maximum length"))
+        assert(E.message.contains("..."))
+        assert(E.message.length < 256)
+        got_error = true
+    }
+    assert(got_error)
+
+    // Huge adversarial input with thousands of tokens
+    let huge = "* ".repeat(10_000)
+    assert(!cron.is_valid(huge.view()))
+    let huge_err = false
+    cron.parse_bytes(huge.view()) ! {
+        assert(E is .syntax)
+        assert(E.message.length < 256)
+        huge_err = true
+    }
+    assert(huge_err)
+
+    // Many fields within 1024 bytes still fails cleanly
+    let many_fields = "* ".repeat(100)
+    assert(!cron.is_valid(many_fields.view()))
+    cron.parse(many_fields) ! {
+        assert(E is .syntax)
+        assert(E.message.contains("100 fields"))
+        assert(E.message.length < 256)
+    }
+}
+
+test "parse_bytes and is_valid" {
+    let line = "job: 30 9 * * MON-FRI # comment"
+    let slice = line.view(5, 16)
+    assert(cron.is_valid(slice))
+    let from_bytes = cron.parse_bytes(slice) !!
+    let from_str = cron.parse("30 9 * * MON-FRI") !!
+    assert(from_bytes.expression == "30 9 * * MON-FRI")
+    assert(from_bytes.equals(from_str))
+
+    assert(cron.is_valid("@hourly".view()))
+    assert(cron.is_valid("*/15 0-23 1,L * 5L\r\n".view()))
+    assert(cron.is_valid("0 0 29 2 *".view()))
+    assert(!cron.is_valid("".view()))
+    assert(!cron.is_valid("0 0 30 2 *".view()))
+    assert(!cron.is_valid("0 24 * * *".view()))
+    assert(!cron.is_valid("@bogus".view()))
+    assert(!cron.is_valid("@daily extra".view()))
+
+    let saw_impossible = false
+    cron.parse_bytes("0 0 30 2 *".view()) ! {
+        assert(E is .impossible)
+        saw_impossible = true
+    }
+    assert(saw_impossible)
+}
+
+test "Schedule to_string and structural equals" {
+    let hourly = cron.parse("@hourly") !!
+    let explicit = cron.parse("0 * * * *") !!
+    let six_field = cron.parse("0 0 * * * *") !!
+    assert(hourly.to_string() == "@hourly")
+    assert(("s=" + hourly) == "s=@hourly")
+    assert(hourly.equals(explicit))
+    assert(hourly == explicit)
+    assert(hourly == six_field)
+
+    assert((cron.parse("@daily") !!) == (cron.parse("@midnight") !!))
+    assert((cron.parse("@yearly") !!) == (cron.parse("@annually") !!))
+    assert((cron.parse("@weekly") !!) == (cron.parse("0 0 ? * 7") !!))
+    assert((cron.parse("0 9 * * 1/2") !!) == (cron.parse("0 9 * * 1,3,5") !!))
+    assert((cron.parse("0 9 * * 1/2") !!) != (cron.parse("0 9 * * 0,1,3,5") !!))
+    assert((cron.parse("0 9 * * 7/2") !!) == (cron.parse("0 9 * * 0,2,4,6") !!))
+    // Extensional equivalence across month lengths
+    assert((cron.parse("0 0 31 1 *") !!) == (cron.parse("0 0 L 1 *") !!))
+    assert((cron.parse("0 0 15 * 0-6") !!) == (cron.parse("0 0 * * *") !!))
+    assert((cron.parse("0 0 1-31 * 1") !!) != (cron.parse("0 0 * * 1") !!))
+    assert((cron.parse("0 0 * * MON#1,MON#2,MON#3,MON#4,MON#5") !!) == (cron.parse("0 0 * * MON") !!))
+}
+
+test "next_or_same, prev_or_same, previous, between and count_between" {
+    let daily = cron.parse("0 12 * * *") !!
+    let noon = time.DateTime.from_iso8601("2026-10-04T12:00:00Z") !!
+    let noon_plus_us = time.DateTime.from_iso8601("2026-10-04T12:00:00.000001Z") !!
+    let before_noon = time.DateTime.from_iso8601("2026-10-04T11:59:59.999999Z") !!
+
+    assert(show(daily.next_or_same(noon) ?? panic("none")) == "2026-10-04 12:00:00 +00:00")
+    assert(show(daily.next_or_same(noon_plus_us) ?? panic("none")) == "2026-10-05 12:00:00 +00:00")
+    assert(show(daily.next_or_same(before_noon) ?? panic("none")) == "2026-10-04 12:00:00 +00:00")
+
+    assert(show(daily.prev_or_same(noon) ?? panic("none")) == "2026-10-04 12:00:00 +00:00")
+    assert(show(daily.prev_or_same(noon_plus_us) ?? panic("none")) == "2026-10-04 12:00:00 +00:00")
+    assert(show(daily.prev_or_same(before_noon) ?? panic("none")) == "2026-10-03 12:00:00 +00:00")
+
+    // Pre-1970 negative timestamps with sub-second precision
+    let pre70 = time.DateTime.from_iso8601("1969-12-31T12:00:00.500000Z") !!
+    assert(show(daily.next_or_same(pre70) ?? panic("none")) == "1970-01-01 12:00:00 +00:00")
+    assert(show(daily.prev_or_same(pre70) ?? panic("none")) == "1969-12-31 12:00:00 +00:00")
+
+    // DST fall-back: 30 2 * * * only fires on first pass (+02:00), not second (+01:00)
+    let ams = time.zone("Europe/Amsterdam") !!
+    let night = cron.parse("30 2 * * *") !!
+    let pass1 = (time.DateTime.from_iso8601("2026-10-25T00:30:00Z") !!).in_zone(ams) !!
+    let pass2 = (time.DateTime.from_iso8601("2026-10-25T01:30:00Z") !!).in_zone(ams) !!
+    assert(show(night.next_or_same(pass1) ?? panic("none")) == "2026-10-25 02:30:00 +02:00")
+    assert(show(night.next_or_same(pass2) ?? panic("none")) == "2026-10-26 02:30:00 +01:00")
+    assert(show(night.prev_or_same(pass2) ?? panic("none")) == "2026-10-25 02:30:00 +02:00")
+
+    // `previous` iterator
+    let prev_list = Array[String]{}
+    each daily.previous(noon) as at, i {
+        if i == 3 : break
+        prev_list.append(show(at))
+    }
+    assert(prev_list.length == 3)
+    assert(prev_list[0] == "2026-10-03 12:00:00 +00:00")
+    assert(prev_list[1] == "2026-10-02 12:00:00 +00:00")
+    assert(prev_list[2] == "2026-10-01 12:00:00 +00:00")
+
+    // `previous` stops cleanly at year 1
+    let min_sched = cron.parse("* * * * *") !!
+    let y1 = time.DateTime.from_iso8601("0001-01-01T00:02:00Z") !!
+    let y1_count: uint = 0
+    each min_sched.previous(y1) as _ {
+        y1_count++
+    }
+    assert(y1_count == 2)
+
+    // `between` and `count_between`
+    let from = time.DateTime.from_iso8601("2026-10-04T12:00:00Z") !!
+    let to = time.DateTime.from_iso8601("2026-10-07T12:00:00Z") !!
+    let between_list = Array[String]{}
+    each daily.between(from, to) as at {
+        between_list.append(show(at))
+    }
+    assert(between_list.length == 4)
+    assert(between_list[0] == "2026-10-04 12:00:00 +00:00")
+    assert(between_list[3] == "2026-10-07 12:00:00 +00:00")
+    assert(daily.count_between(from, to) == 4)
+    assert(daily.count_between(to, from) == 0)
+    assert(daily.count_between(from, from) == 1)
+    assert(daily.count_between(noon_plus_us, noon_plus_us) == 0)
+
+    // Cross-check `count_between` against `between` iteration across multiple expressions & zones
+    let exprs = Array[String]{ "*/15 9-17 * * MON-FRI", "30 2 L * *", "0 0 1,15 * *", "*/30 * * * *", "10,40 5,20 * * 5L" }
+    let span_from_utc = time.DateTime.new(2026, 2, 15, 10, 20, 30) !!
+    let span_to_utc = time.DateTime.new(2026, 11, 20, 18, 45, 10) !!
+    let fixed_z = time.fixed_zone(5 * 3600 + 1800)
+    each exprs as expr {
+        let sched = cron.parse(expr) !!
+        // UTC
+        let iter_count: uint = 0
+        each sched.between(span_from_utc, span_to_utc) as _ : iter_count++
+        assert(sched.count_between(span_from_utc, span_to_utc) == iter_count)
+        // Fixed offset
+        let ff = span_from_utc.in_zone(fixed_z) !!
+        let ft = span_to_utc.in_zone(fixed_z) !!
+        let f_iter: uint = 0
+        each sched.between(ff, ft) as _ : f_iter++
+        assert(sched.count_between(ff, ft) == f_iter)
+        // DST zone spanning both March and October transitions
+        let df = span_from_utc.in_zone(ams) !!
+        let dt = span_to_utc.in_zone(ams) !!
+        let d_iter: uint = 0
+        each sched.between(df, dt) as _ : d_iter++
+        assert(sched.count_between(df, dt) == d_iter)
+    }
+
+    // Fast O(months) `count_between` on a huge 100-year per-second schedule
+    let every_sec = cron.parse("* * * * * *") !!
+    let c_start = time.DateTime.new(2000, 1, 1, 0, 0, 0) !!
+    let c_end = time.DateTime.new(2100, 1, 1, 0, 0, 0) !!
+    let expected_secs = (c_end.unix_seconds() - c_start.unix_seconds() + 1).to(uint)
+    assert(every_sec.count_between(c_start, c_end) == expected_secs)
+}
+
+test "zero-allocation Unix and batch APIs" {
+    let sched = cron.parse("*/15 9-17 * * MON-FRI") !!
+    let start_dt = time.DateTime.new(2026, 1, 1, 0, 0, 0) !!
+    let start_s = start_dt.unix_seconds()
+
+    // UTC (zone = null) agrees with DateTime API
+    let u_next = sched.next_unix(start_s) ?? panic("no next_unix")
+    let dt_next = sched.next(start_dt) ?? panic("no next")
+    assert(u_next == dt_next.unix_seconds())
+    assert(sched.matches_unix(u_next))
+    assert(!sched.matches_unix(u_next + 1))
+
+    let u_prev = sched.prev_unix(u_next) ?? panic("no prev_unix")
+    let dt_prev = sched.prev(dt_next) ?? panic("no prev")
+    assert(u_prev == dt_prev.unix_seconds())
+    assert(sched.matches_unix(u_prev))
+
+    // next_unix_batch and prev_unix_batch in UTC, fixed zone, and DST zone
+    let ams = time.zone("Europe/Amsterdam") !!
+    let fixed = time.fixed_zone(-18_000)
+    let zones = Array[?time.Zone]{ null, time.utc(), fixed, ams }
+    let hourly = cron.parse("*/30 * * * *") !!
+    let dst_start = (time.DateTime.from_iso8601("2026-10-25T00:00:00+02:00") !!).unix_seconds()
+
+    each zones as z {
+        let buf = [int]{ 0 x 64 }
+        let n = hourly.next_unix_batch(dst_start, buf, z)
+        assert(n == 64)
+        let cursor = dst_start
+        let i: uint = 0
+        while i < n {
+            let single = hourly.next_unix(cursor, z) ?? panic("missing single next")
+            assert(buf[i] == single)
+            assert(hourly.matches_unix(buf[i], z))
+            cursor = single
+            i++
+        }
+
+        let pbuf = [int]{ 0 x 64 }
+        let pn = hourly.prev_unix_batch(buf[n - 1] + 1, pbuf, z)
+        assert(pn == 64)
+        let j: uint = 0
+        while j < pn {
+            assert(pbuf[j] == buf[n - 1 - j])
+            j++
+        }
+    }
+
+    // Empty output slice returns 0
+    let empty = [int]{ 0 x 0 }
+    assert(sched.next_unix_batch(start_s, empty) == 0)
+    assert(sched.prev_unix_batch(start_s, empty) == 0)
+
+    // Partial batch near end of year 9999 and start of year 1
+    let min_sched = cron.parse("* * * * *") !!
+    let end_s = (time.DateTime.new(9999, 12, 31, 23, 57, 0) !!).unix_seconds()
+    let tail = [int]{ 0 x 10 }
+    let tail_n = min_sched.next_unix_batch(end_s, tail)
+    assert(tail_n == 2) // 23:58 and 23:59
+
+    let begin_s = (time.DateTime.new(1, 1, 1, 0, 2, 0) !!).unix_seconds()
+    let head = [int]{ 0 x 10 }
+    let head_n = min_sched.prev_unix_batch(begin_s, head)
+    assert(head_n == 2) // 00:01 and 00:00
+
+    // Extreme integer boundaries do not overflow
+    assert(!isset(min_sched.next_unix(int.$max)))
+    assert(!isset(min_sched.prev_unix(int.$min)))
+    assert(isset(min_sched.next_unix(int.$min)))
+    assert(isset(min_sched.prev_unix(int.$max)))
+    assert(!min_sched.matches_unix(int.$max))
+    assert(!min_sched.matches_unix(int.$min))
+}
+
+test "year 1 and year 9999 boundaries in extreme non-UTC offsets" {
+    let min_sched = cron.parse("* * * * *") !!
+
+    // UTC+14 at year 1 (unix_seconds is in year 0 in UTC!)
+    let plus14 = time.fixed_zone(14 * 3600)
+    let y1_plus14 = time.DateTime.new_in(plus14, 1, 1, 1, 0, 1, 0) !!
+    let p = min_sched.prev(y1_plus14) ?? panic("missing 0001-01-01 00:00 +14:00")
+    assert(show(p) == "0001-01-01 00:00:00 +14:00")
+    assert(min_sched.matches(p))
+    assert(min_sched.matches_unix(p.unix_seconds(), plus14))
+    assert(!isset(min_sched.prev(p)))
+    assert(!isset(min_sched.prev_unix(p.unix_seconds(), plus14)))
+    assert(show(min_sched.next(p) ?? panic("none")) == "0001-01-01 00:01:00 +14:00")
+
+    // UTC-12 at year 9999 (unix_seconds is in year 10000 in UTC!)
+    let minus12 = time.fixed_zone(-12 * 3600)
+    let y9999_minus12 = time.DateTime.new_in(minus12, 9999, 12, 31, 23, 58, 0) !!
+    let n = min_sched.next(y9999_minus12) ?? panic("missing 9999-12-31 23:59 -12:00")
+    assert(show(n) == "9999-12-31 23:59:00 -12:00")
+    assert(min_sched.matches(n))
+    assert(min_sched.matches_unix(n.unix_seconds(), minus12))
+    assert(!isset(min_sched.next(n)))
+    assert(!isset(min_sched.next_unix(n.unix_seconds(), minus12)))
+    assert(show(min_sched.prev(n) ?? panic("none")) == "9999-12-31 23:58:00 -12:00")
+}

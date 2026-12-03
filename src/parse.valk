@@ -5,6 +5,79 @@ value KIND_DOM (3)
 value KIND_MONTH (4)
 value KIND_DOW (5)
 
+// Maximum cron expression length in bytes (protects against untrusted input DoS)
+value MAX_EXPRESSION_LENGTH (1024)
+// Maximum number of bytes quoted in error messages
+value MAX_ERROR_EXPR_LEN (128)
+
+struct FieldSpans {
+    count: uint
+    s0: uint
+    l0: uint
+    s1: uint
+    l1: uint
+    s2: uint
+    l2: uint
+    s3: uint
+    l3: uint
+    s4: uint
+    l4: uint
+    s5: uint
+    l5: uint
+
+    fn start_at(index: uint) uint {
+        if index == 0 : return this.s0
+        if index == 1 : return this.s1
+        if index == 2 : return this.s2
+        if index == 3 : return this.s3
+        if index == 4 : return this.s4
+        return this.s5
+    }
+
+    fn len_at(index: uint) uint {
+        if index == 0 : return this.l0
+        if index == 1 : return this.l1
+        if index == 2 : return this.l2
+        if index == 3 : return this.l3
+        if index == 4 : return this.l4
+        return this.l5
+    }
+}
+
+struct ParsedSchedule {
+    seconds: u64
+    minutes: u64
+    hours: u64
+    days: u64
+    months: u64
+    weekdays: u64
+    last_days: u64
+    near_weekdays: u64
+    last_weekday: bool
+    last_of: u64
+    nth: u64
+    dom_star: bool
+    dow_star: bool
+}
+
+fn empty_parsed() ParsedSchedule {
+    return ParsedSchedule {
+        seconds: 0
+        minutes: 0
+        hours: 0
+        days: 0
+        months: 0
+        weekdays: 0
+        last_days: 0
+        near_weekdays: 0
+        last_weekday: false
+        last_of: 0
+        nth: 0
+        dom_star: false
+        dow_star: false
+    }
+}
+
 /// Parses a cron expression.
 ///
 /// Five fields are `minute hour day-of-month month day-of-week`; six put `second` first. A field
@@ -20,72 +93,255 @@ value KIND_DOW (5)
 /// When both day fields are restricted a day matches either one, as in Vixie cron; when one
 /// of them starts with `*` or is `?`, a day must match both. The macros `@yearly`
 /// (`@annually`), `@monthly`, `@weekly`, `@daily` (`@midnight`) and `@hourly` stand for their
-/// usual expressions.
+/// usual expressions. Standard ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) separates fields.
 ///
 /// Throws `syntax` or `range` with a message that names the problem, and `impossible` for an
-/// expression no date can match, such as `0 0 30 2 *`.
+/// expression no date can match, such as `0 0 30 2 *`. Expressions longer than 1024 bytes are
+/// rejected with `syntax`.
 + fn parse(expression: String) Schedule !Error {
-    let fields = split_fields(expression)
-    if fields.length > 0 && fields[0][0] == '@' {
-        let name = fields[0].lower()
-        let count = fields.length
-        if name == "@yearly" || name == "@annually" : fields = split_fields("0 0 1 1 *")
-        else if name == "@monthly" : fields = split_fields("0 0 1 * *")
-        else if name == "@weekly" : fields = split_fields("0 0 * * 0")
-        else if name == "@daily" || name == "@midnight" : fields = split_fields("0 0 * * *")
-        else if name == "@hourly" : fields = split_fields("0 * * * *")
-        else : syntax_error(expression, "unknown macro " + fields[0])
-        if count > 1 : syntax_error(expression, "a macro stands alone")
-    }
-    if fields.length != 5 && fields.length != 6 {
-        syntax_error(expression, "it has " + fields.length + " fields, where 5 or 6 are expected")
-    }
-
-    let s = Schedule { expression: expression }
-    let at: uint = 0
-    if fields.length == 6 {
-        s.seconds = parse_field(s, fields[0], KIND_SECOND) !>
-        at = 1
-    } else {
-        s.seconds = 1
-    }
-    s.minutes = parse_field(s, fields[at], KIND_MINUTE) !>
-    s.hours = parse_field(s, fields[at + 1], KIND_HOUR) !>
-    s.days = parse_field(s, fields[at + 2], KIND_DOM) !>
-    s.months = parse_field(s, fields[at + 3], KIND_MONTH) !>
-    s.weekdays = parse_field(s, fields[at + 4], KIND_DOW) !>
-    s.repeats = s.hours == ALL_HOURS
-
-    if !can_match(s) : throw .impossible(invalid(expression, "no date matches it"))
-    return s
+    let parsed = empty_parsed()
+    parse_core(expression.view(), &parsed, true) !>
+    return build_schedule(expression, &parsed)
 }
 
-fn split_fields(text: String) Array[String] {
-    let fields = Array[String]{}
+/// Parses a cron expression directly from a byte slice without intermediate string allocations.
+///
+/// Follows the exact same grammar, limits, and error rules as `parse`.
++ fn parse_bytes(expression: local &[u8]) Schedule !Error {
+    let parsed = empty_parsed()
+    parse_core(expression, &parsed, true) !>
+    return build_schedule(expression.to_string(), &parsed)
+}
+
+/// Returns whether `expression` is a valid, matchable cron expression without heap allocations.
++ fn is_valid(expression: local &[u8]) bool {
+    let parsed = empty_parsed()
+    parse_core(expression, &parsed, false) ! return false
+    return true
+}
+
+fn build_schedule(expression: String, p: local &ParsedSchedule) Schedule {
+    let dow_any = p.dow_star && p.weekdays == ALL_WEEKDAYS && p.last_of == 0 && p.nth == 0
+    let plain_dom = dow_any && p.last_days == 0 && p.near_weekdays == 0 && !p.last_weekday
+    let needs_weekday = !dow_any || p.near_weekdays != 0 || p.last_weekday
+    return Schedule {
+        expression: expression
+        seconds: p.seconds
+        minutes: p.minutes
+        hours: p.hours
+        days: p.days
+        months: p.months
+        weekdays: p.weekdays
+        last_days: p.last_days
+        near_weekdays: p.near_weekdays
+        last_weekday: p.last_weekday
+        last_of: p.last_of
+        nth: p.nth
+        dom_star: p.dom_star
+        dow_star: p.dow_star
+        repeats: p.hours == ALL_HOURS
+        plain_dom: plain_dom
+        needs_weekday: needs_weekday
+    }
+}
+
+fn parse_core(raw: local &[u8], out: local mut &ParsedSchedule, format_errors: bool) !Error {
+    if raw.length > MAX_EXPRESSION_LENGTH {
+        if !format_errors : throw .syntax("")
+        throw .syntax(invalid_bytes(raw, "expression exceeds maximum length of " + MAX_EXPRESSION_LENGTH + " bytes"))
+    }
+    let spans = scan_fields(raw)
+    if spans.count > 0 && raw[spans.s0] == '@' {
+        let matched = apply_macro(raw, spans.s0, spans.l0, out)
+        if !matched {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "unknown macro " + slice_to_string(raw, spans.s0, spans.l0)))
+        }
+        if spans.count > 1 {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "a macro stands alone"))
+        }
+        return
+    }
+    if spans.count != 5 && spans.count != 6 {
+        if !format_errors : throw .syntax("")
+        throw .syntax(invalid_bytes(raw, "it has " + spans.count + " fields, where 5 or 6 are expected"))
+    }
+
+    let at: uint = 0
+    if spans.count == 6 {
+        out.seconds = parse_field(raw, spans.s0, spans.l0, out, KIND_SECOND, format_errors) !>
+        at = 1
+    } else {
+        out.seconds = 1
+    }
+    out.minutes = parse_field(raw, spans.start_at(at), spans.len_at(at), out, KIND_MINUTE, format_errors) !>
+    out.hours = parse_field(raw, spans.start_at(at + 1), spans.len_at(at + 1), out, KIND_HOUR, format_errors) !>
+    out.days = parse_field(raw, spans.start_at(at + 2), spans.len_at(at + 2), out, KIND_DOM, format_errors) !>
+    out.months = parse_field(raw, spans.start_at(at + 3), spans.len_at(at + 3), out, KIND_MONTH, format_errors) !>
+    out.weekdays = parse_field(raw, spans.start_at(at + 4), spans.len_at(at + 4), out, KIND_DOW, format_errors) !>
+
+    if !can_match_parsed(out) {
+        if !format_errors : throw .impossible("")
+        throw .impossible(invalid_bytes(raw, "no date matches it"))
+    }
+}
+
+fn scan_fields(raw: local &[u8]) FieldSpans {
+    let spans = FieldSpans {
+        count: 0
+        s0: 0, l0: 0
+        s1: 0, l1: 0
+        s2: 0, l2: 0
+        s3: 0, l3: 0
+        s4: 0, l4: 0
+        s5: 0, l5: 0
+    }
     let i: uint = 0
-    while i < text.length {
-        let c = text[i]
-        if c == ' ' || c == '\t' {
+    let len = raw.length
+    while i < len {
+        if is_space(raw[i]) {
             i++
             continue
         }
         let start = i
-        while i < text.length && text[i] != ' ' && text[i] != '\t' : i++
-        fields.append(text.range(start, i - start))
+        while i < len && !is_space(raw[i]) : i++
+        let flen = i - start
+        if spans.count == 0 {
+            spans.s0 = start
+            spans.l0 = flen
+        } else if spans.count == 1 {
+            spans.s1 = start
+            spans.l1 = flen
+        } else if spans.count == 2 {
+            spans.s2 = start
+            spans.l2 = flen
+        } else if spans.count == 3 {
+            spans.s3 = start
+            spans.l3 = flen
+        } else if spans.count == 4 {
+            spans.s4 = start
+            spans.l4 = flen
+        } else if spans.count == 5 {
+            spans.s5 = start
+            spans.l5 = flen
+        }
+        spans.count++
     }
-    return fields
+    return spans
 }
 
-fn syntax_error(expression: String, message: String) !Error $throw {
-    throw .syntax(invalid(expression, message))
+fn apply_macro(raw: local &[u8], start: uint, len: uint, out: local mut &ParsedSchedule) bool {
+    if slice_eq_ascii_lower(raw, start, len, "@yearly") || slice_eq_ascii_lower(raw, start, len, "@annually") {
+        out.seconds = 1
+        out.minutes = 1
+        out.hours = 1
+        out.days = 1.to(u64) << 1
+        out.months = 1.to(u64) << 1
+        out.weekdays = ALL_WEEKDAYS
+        out.dom_star = false
+        out.dow_star = true
+        return true
+    }
+    if slice_eq_ascii_lower(raw, start, len, "@monthly") {
+        out.seconds = 1
+        out.minutes = 1
+        out.hours = 1
+        out.days = 1.to(u64) << 1
+        out.months = ALL_MONTHS
+        out.weekdays = ALL_WEEKDAYS
+        out.dom_star = false
+        out.dow_star = true
+        return true
+    }
+    if slice_eq_ascii_lower(raw, start, len, "@weekly") {
+        out.seconds = 1
+        out.minutes = 1
+        out.hours = 1
+        out.days = ALL_DAYS
+        out.months = ALL_MONTHS
+        out.weekdays = 1
+        out.dom_star = true
+        out.dow_star = false
+        return true
+    }
+    if slice_eq_ascii_lower(raw, start, len, "@daily") || slice_eq_ascii_lower(raw, start, len, "@midnight") {
+        out.seconds = 1
+        out.minutes = 1
+        out.hours = 1
+        out.days = ALL_DAYS
+        out.months = ALL_MONTHS
+        out.weekdays = ALL_WEEKDAYS
+        out.dom_star = true
+        out.dow_star = true
+        return true
+    }
+    if slice_eq_ascii_lower(raw, start, len, "@hourly") {
+        out.seconds = 1
+        out.minutes = 1
+        out.hours = ALL_HOURS
+        out.days = ALL_DAYS
+        out.months = ALL_MONTHS
+        out.weekdays = ALL_WEEKDAYS
+        out.dom_star = true
+        out.dow_star = true
+        return true
+    }
+    return false
 }
 
-fn range_error(expression: String, message: String) !Error $throw {
-    throw .range(invalid(expression, message))
+fn invalid_bytes(raw: local &[u8], message: String) String {
+    let quoted = raw.length <= MAX_ERROR_EXPR_LEN
+        ? raw.to_string()
+        : raw.view(0, MAX_ERROR_EXPR_LEN).to_string() + "..."
+    return "Invalid cron expression \"" + quoted + "\": " + message
 }
 
-fn invalid(expression: String, message: String) String {
-    return "Invalid cron expression \"" + expression + "\": " + message
+fn slice_to_string(raw: local &[u8], start: uint, len: uint) String {
+    let capped = len > MAX_ERROR_EXPR_LEN ? MAX_ERROR_EXPR_LEN : len
+    return raw.view(start, capped).to_string()
+}
+
+fn slice_upper_string(raw: local &[u8], start: uint, len: uint) String {
+    let capped = len > MAX_ERROR_EXPR_LEN ? MAX_ERROR_EXPR_LEN : len
+    return raw.view(start, capped).to_string().upper()
+}
+
+fn slice_eq_ascii_lower(raw: local &[u8], start: uint, len: uint, lower_target: String) bool {
+    if len != lower_target.length : return false
+    let i: uint = 0
+    while i < len {
+        if ascii_lower(raw[start + i]) != lower_target[i] : return false
+        i++
+    }
+    return true
+}
+
+fn find_byte_in(raw: local &[u8], start: uint, len: uint, target: u8) uint {
+    let i: uint = 0
+    while i < len {
+        if raw[start + i] == target : return i
+        i++
+    }
+    return len
+}
+
+fn is_space(c: u8) bool $inline {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+fn ascii_upper(c: u8) u8 $inline {
+    if c >= 'a' && c <= 'z' : return c - 32
+    return c
+}
+
+fn ascii_lower(c: u8) u8 $inline {
+    if c >= 'A' && c <= 'Z' : return c + 32
+    return c
+}
+
+fn is_upper_letter(c: u8) bool $inline {
+    return c >= 'A' && c <= 'Z'
 }
 
 fn kind_name(kind: uint) String {
@@ -110,101 +366,128 @@ fn kind_max(kind: uint) uint {
     return 59
 }
 
-fn parse_field(s: Schedule, field: String, kind: uint) u64 !Error {
+fn parse_field(raw: local &[u8], start: uint, len: uint, out: local mut &ParsedSchedule, kind: uint, format_errors: bool) u64 !Error {
     let day_field = kind == KIND_DOM || kind == KIND_DOW
-    if field[0] == '*' || (day_field && field == "?") {
-        if kind == KIND_DOM : s.dom_star = true
-        if kind == KIND_DOW : s.dow_star = true
+    let is_qmark = len == 1 && raw[start] == '?'
+    if raw[start] == '*' || (day_field && is_qmark) {
+        if kind == KIND_DOM : out.dom_star = true
+        if kind == KIND_DOW : out.dow_star = true
     }
-    if field == "?" {
-        if !day_field : syntax_error(s.expression, "'?' is only allowed in the day fields")
+    if is_qmark {
+        if !day_field {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "'?' is only allowed in the day fields"))
+        }
         if kind == KIND_DOM : return ALL_DAYS
         return ALL_WEEKDAYS
     }
     let mask: u64 = 0
-    let start: uint = 0
+    let pos: uint = 0
     while true {
-        let end = field.index_of_byte(',', start) !? field.length
-        let item = field.range(start, end - start)
-        if item.length == 0 : syntax_error(s.expression, "the " + kind_name(kind) + " field has an empty item")
-        mask |= parse_item(s, item.upper(), kind) !>
-        if end == field.length : break
-        start = end + 1
+        let rel = find_byte_in(raw, start + pos, len - pos, ',')
+        if rel == 0 {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "the " + kind_name(kind) + " field has an empty item"))
+        }
+        mask |= parse_item(raw, start + pos, rel, out, kind, format_errors) !>
+        if pos + rel == len : break
+        pos = pos + rel + 1
     }
     return mask
 }
 
-fn parse_item(s: Schedule, item: String, kind: uint) u64 !Error {
-    let name = kind_name(kind)
+fn parse_item(raw: local &[u8], start: uint, len: uint, out: local mut &ParsedSchedule, kind: uint, format_errors: bool) u64 !Error {
+    let first = ascii_upper(raw[start])
     if kind == KIND_DOM {
-        if item == "L" {
-            s.last_days |= 1
+        if len == 1 && first == 'L' {
+            out.last_days |= 1
             return 0
         }
-        if item == "LW" {
-            s.last_weekday = true
+        if len == 2 && first == 'L' && ascii_upper(raw[start + 1]) == 'W' {
+            out.last_weekday = true
             return 0
         }
-        if item.starts_with("L-") {
-            let n = parse_number(s, item.range(2, item.length - 2), kind) !>
-            if n < 1 || n > 30 : range_error(s.expression, "the offset in " + item + " must be 1 to 30")
-            s.last_days |= 1.to(u64) << n
+        if len >= 2 && first == 'L' && raw[start + 1] == '-' {
+            let n = parse_number(raw, start + 2, len - 2, kind, format_errors) !>
+            if n < 1 || n > 30 {
+                if !format_errors : throw .range("")
+                throw .range(invalid_bytes(raw, "the offset in " + slice_upper_string(raw, start, len) + " must be 1 to 30"))
+            }
+            out.last_days |= 1.to(u64) << n
             return 0
         }
-        if item.length > 1 && item[item.length - 1] == 'W' {
-            let n = parse_value(s, item.range(0, item.length - 1), kind) !>
-            s.near_weekdays |= 1.to(u64) << n
+        if len > 1 && ascii_upper(raw[start + len - 1]) == 'W' {
+            let n = parse_value(raw, start, len - 1, kind, format_errors) !>
+            out.near_weekdays |= 1.to(u64) << n
             return 0
         }
     }
     if kind == KIND_DOW {
-        let hash = item.index_of_byte('#') ! {
-            // `5L`, or `L5` as croniter writes it
-            if item.length > 1 && (item[item.length - 1] == 'L' || item[0] == 'L') {
-                let digits = item[0] == 'L' ? item.range(1, item.length - 1) : item.range(0, item.length - 1)
-                let w = (parse_value(s, digits, kind) !>) % 7
-                s.last_of |= 1.to(u64) << w
+        let hash = find_byte_in(raw, start, len, '#')
+        if hash == len {
+            // `5L`, or `L5` as croniter writes it (also `FRIL` / `LFRI`)
+            let last = ascii_upper(raw[start + len - 1])
+            if len > 1 && (last == 'L' || first == 'L') {
+                let d_start = first == 'L' ? start + 1 : start
+                let w = (parse_value(raw, d_start, len - 1, kind, format_errors) !>) % 7
+                out.last_of |= 1.to(u64) << w
                 return 0
             }
-            return parse_range(s, item, kind) !>
+            return parse_range(raw, start, len, kind, format_errors) !>
         }
-        let w = (parse_value(s, item.range(0, hash), kind) !>) % 7
-        let n = parse_number(s, item.range(hash + 1, item.length - hash - 1), kind) !>
-        if n < 1 || n > 5 : range_error(s.expression, "the week in " + item + " must be 1 to 5")
-        s.nth |= 1.to(u64) << (w * 5 + n - 1)
+        let w = (parse_value(raw, start, hash, kind, format_errors) !>) % 7
+        let n = parse_number(raw, start + hash + 1, len - hash - 1, kind, format_errors) !>
+        if n < 1 || n > 5 {
+            if !format_errors : throw .range("")
+            throw .range(invalid_bytes(raw, "the week in " + slice_upper_string(raw, start, len) + " must be 1 to 5"))
+        }
+        out.nth |= 1.to(u64) << (w * 5 + n - 1)
         return 0
     }
-    if item == "L" || item == "W" || item == "?" {
-        syntax_error(s.expression, "'" + item + "' is not allowed in the " + name + " field")
+    if len == 1 && (first == 'L' || first == 'W' || first == '?') {
+        if !format_errors : throw .syntax("")
+        throw .syntax(invalid_bytes(raw, "'" + slice_upper_string(raw, start, len) + "' is not allowed in the " + kind_name(kind) + " field"))
     }
-    return parse_range(s, item, kind) !>
+    return parse_range(raw, start, len, kind, format_errors) !>
 }
 
 // `*`, `a`, `a-b`, each with an optional `/step`
-fn parse_range(s: Schedule, item: String, kind: uint) u64 !Error {
+fn parse_range(raw: local &[u8], start: uint, len: uint, kind: uint, format_errors: bool) u64 !Error {
     let min = kind_min(kind)
     let max = kind_max(kind)
-    let base = item
+    let base_len = len
     let step: uint = 1
     let has_step = false
-    let slash = item.index_of_byte('/') !? item.length
-    if slash < item.length {
-        base = item.range(0, slash)
-        step = parse_number(s, item.range(slash + 1, item.length - slash - 1), kind) !>
-        if step == 0 : range_error(s.expression, "the step in " + item + " must be at least 1")
+    let slash = find_byte_in(raw, start, len, '/')
+    if slash < len {
+        base_len = slash
+        step = parse_number(raw, start + slash + 1, len - slash - 1, kind, format_errors) !>
+        if step == 0 {
+            if !format_errors : throw .range("")
+            throw .range(invalid_bytes(raw, "the step in " + slice_upper_string(raw, start, len) + " must be at least 1"))
+        }
         has_step = true
     }
     let low = min
     let high = max
     if kind == KIND_DOW : high = 6
-    if base != "*" {
-        let dash = base.index_of_byte('-') !? base.length
-        if dash < base.length {
-            low = parse_value(s, base.range(0, dash), kind) !>
-            high = parse_value(s, base.range(dash + 1, base.length - dash - 1), kind) !>
+    if !(base_len == 1 && raw[start] == '*') {
+        let dash = find_byte_in(raw, start, base_len, '-')
+        if dash < base_len {
+            low = parse_value(raw, start, dash, kind, format_errors) !>
+            high = parse_value(raw, start + dash + 1, base_len - dash - 1, kind, format_errors) !>
         } else {
-            low = parse_value(s, base, kind) !>
-            high = has_step ? max : low
+            low = parse_value(raw, start, base_len, kind, format_errors) !>
+            if has_step {
+                if kind == KIND_DOW {
+                    low = low % 7
+                    high = 6
+                } else {
+                    high = max
+                }
+            } else {
+                high = low
+            }
         }
     }
     if kind == KIND_DOW && low > high {
@@ -235,48 +518,59 @@ fn parse_range(s: Schedule, item: String, kind: uint) u64 !Error {
 }
 
 // A number or name within the range of the field
-fn parse_value(s: Schedule, text: String, kind: uint) uint !Error {
-    if text.length == 3 && is_letter(text[0]) {
-        let names = kind == KIND_MONTH ? "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC" : (kind == KIND_DOW ? "SUNMONTUEWEDTHUFRISAT" : "")
-        let i: uint = 0
-        while i + 3 <= names.length {
-            if names[i] == text[0] && names[i + 1] == text[1] && names[i + 2] == text[2] {
-                return i / 3 + kind_min(kind)
+fn parse_value(raw: local &[u8], start: uint, len: uint, kind: uint, format_errors: bool) uint !Error {
+    if len == 3 {
+        let c0 = ascii_upper(raw[start])
+        if is_upper_letter(c0) {
+            let c1 = ascii_upper(raw[start + 1])
+            let c2 = ascii_upper(raw[start + 2])
+            let names = kind == KIND_MONTH ? "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC" : (kind == KIND_DOW ? "SUNMONTUEWEDTHUFRISAT" : "")
+            let i: uint = 0
+            while i + 3 <= names.length {
+                if names[i] == c0 && names[i + 1] == c1 && names[i + 2] == c2 {
+                    return i / 3 + kind_min(kind)
+                }
+                i += 3
             }
-            i += 3
         }
     }
-    let n = parse_number(s, text, kind) !>
+    let n = parse_number(raw, start, len, kind, format_errors) !>
     if n < kind_min(kind) || n > kind_max(kind) {
-        range_error(s.expression, kind_name(kind) + " " + n + " is out of range " + kind_min(kind) + "-" + kind_max(kind))
+        if !format_errors : throw .range("")
+        throw .range(invalid_bytes(raw, kind_name(kind) + " " + n + " is out of range " + kind_min(kind) + "-" + kind_max(kind)))
     }
     return n
 }
 
-fn parse_number(s: Schedule, text: String, kind: uint) uint !Error {
-    if text.length == 0 || text.length > 4 : syntax_error(s.expression, "'" + text + "' is not a valid " + kind_name(kind))
+fn parse_number(raw: local &[u8], start: uint, len: uint, kind: uint, format_errors: bool) uint !Error {
+    if len == 0 || len > 4 {
+        if !format_errors : throw .syntax("")
+        throw .syntax(invalid_bytes(raw, "'" + slice_upper_string(raw, start, len) + "' is not a valid " + kind_name(kind)))
+    }
     let n: uint = 0
-    each text as c {
-        if c < '0' || c > '9' : syntax_error(s.expression, "'" + text + "' is not a valid " + kind_name(kind))
+    let i: uint = 0
+    while i < len {
+        let c = raw[start + i]
+        if c < '0' || c > '9' {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "'" + slice_upper_string(raw, start, len) + "' is not a valid " + kind_name(kind)))
+        }
         n = n * 10 + (c - '0').to(uint)
+        i++
     }
     return n
 }
 
-fn is_letter(c: u8) bool {
-    return c >= 'A' && c <= 'Z'
-}
-
-// Whether some month of some year has a day the schedule matches
-fn can_match(s: Schedule) bool {
+// Whether some month of some year has a day the parsed schedule matches
+fn can_match_parsed(p: local &ParsedSchedule) bool {
     let month: uint = 1
     while month <= 12 {
-        if (s.months >> month) & 1 == 1 {
+        if (p.months >> month) & 1 == 1 {
             let dim = days_in_month(2001, month)
             let first: uint = 0
             while first < 7 {
-                if s.days_for(dim, first) != 0 : return true
-                if month == 2 && s.days_for(29, first) != 0 : return true
+                if days_for_masks(p.days, p.last_days, p.near_weekdays, p.last_weekday, p.weekdays, p.last_of, p.nth, p.dom_star, p.dow_star, dim, first) != 0 : return true
+                if month == 2 && days_for_masks(p.days, p.last_days, p.near_weekdays, p.last_weekday, p.weekdays, p.last_of, p.nth, p.dom_star, p.dow_star, 29, first) != 0 : return true
                 first++
             }
         }

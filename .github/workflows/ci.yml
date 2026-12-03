@@ -31,8 +31,14 @@ jobs:
       - name: Install valk
         run: vman use "$VALK_VERSION"
 
+      - name: Lint the sources
+        run: make lint
+
       - name: Run the tests
         run: make test
+
+      - name: Build the example
+        run: valk build ./example -o /tmp/cron_example && rm -f /tmp/cron_example
 
       - name: Check that the api docs match the source
         run: |
