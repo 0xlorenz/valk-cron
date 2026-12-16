@@ -82,7 +82,7 @@ test "matches" {
     assert(!schedule.matches(time.DateTime.new(2026, 10, 5, 9, 30, 1) !!))
     assert(!schedule.matches(time.DateTime.new(2026, 10, 4, 9, 30) !!))
     let zone = time.zone("Asia/Tokyo") !!
-    assert(schedule.matches(time.DateTime.new_in(zone, 2026, 10, 5, 9, 30) !!))
+    assert(schedule.matches(time.DateTime.new_in_zone(zone, 2026, 10, 5, 9, 30) !!))
     assert(schedule.expression == "30 9 * * MON-FRI")
 }
 

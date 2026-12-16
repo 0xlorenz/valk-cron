@@ -10,7 +10,7 @@ fn main() {
     // The next times of an expression, in a time zone
     let schedule = cron.parse("30 9 * * MON-FRI") ! panic(E.message)
     let amsterdam = time.zone("Europe/Amsterdam") ! panic("Unknown zone")
-    let start = time.DateTime.new_in(amsterdam, 2026, 10, 2, 12) ! panic("Invalid date")
+    let start = time.DateTime.new_in_zone(amsterdam, 2026, 10, 2, 12) ! panic("Invalid date")
     println("\"" + schedule.expression + "\" after " + start + ":")
     each schedule.upcoming(start) as at, i {
         if i == 3 : break
@@ -21,7 +21,7 @@ fn main() {
 
     // Around daylight saving time: 02:30 is skipped on March 29, and runs once on October 25
     let night = cron.parse("30 2 * * *") ! panic(E.message)
-    let spring = time.DateTime.new_in(amsterdam, 2026, 3, 28, 12) ! panic("Invalid date")
+    let spring = time.DateTime.new_in_zone(amsterdam, 2026, 3, 28, 12) ! panic("Invalid date")
     println("\"30 2 * * *\" after " + spring + ": " + (night.next(spring) ?? spring))
 
     // Bad expressions say what is wrong

@@ -290,7 +290,7 @@ Make one with `cron.parse` or `cron.parse_bytes`. A schedule matches wall-clock 
 ```valk
 let schedule = cron.parse("30 9 * * MON-FRI") ! panic(E.message)
 let zone = time.zone("Europe/Amsterdam") ! panic("no zone")
-let at = schedule.next(time.DateTime.now_in(zone))
+let at = schedule.next(time.DateTime.now_in_zone(zone))
 ```
 
 For allocation-free hot paths, use `next_unix`, `prev_unix`, `matches_unix`,

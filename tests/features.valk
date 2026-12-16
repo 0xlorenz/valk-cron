@@ -297,7 +297,7 @@ test "year 1 and year 9999 boundaries in extreme non-UTC offsets" {
 
     // UTC+14 at year 1 (unix_seconds is in year 0 in UTC!)
     let plus14 = time.fixed_zone(14 * 3600)
-    let y1_plus14 = time.DateTime.new_in(plus14, 1, 1, 1, 0, 1, 0) !!
+    let y1_plus14 = time.DateTime.new_in_zone(plus14, 1, 1, 1, 0, 1, 0) !!
     let p = min_sched.prev(y1_plus14) ?? panic("missing 0001-01-01 00:00 +14:00")
     assert(show(p) == "0001-01-01 00:00:00 +14:00")
     assert(min_sched.matches(p))
@@ -308,7 +308,7 @@ test "year 1 and year 9999 boundaries in extreme non-UTC offsets" {
 
     // UTC-12 at year 9999 (unix_seconds is in year 10000 in UTC!)
     let minus12 = time.fixed_zone(-12 * 3600)
-    let y9999_minus12 = time.DateTime.new_in(minus12, 9999, 12, 31, 23, 58, 0) !!
+    let y9999_minus12 = time.DateTime.new_in_zone(minus12, 9999, 12, 31, 23, 58, 0) !!
     let n = min_sched.next(y9999_minus12) ?? panic("missing 9999-12-31 23:59 -12:00")
     assert(show(n) == "9999-12-31 23:59:00 -12:00")
     assert(min_sched.matches(n))

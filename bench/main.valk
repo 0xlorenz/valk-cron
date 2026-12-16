@@ -11,7 +11,7 @@ fn main() {
         let z_opt: ?time.Zone = name == "UTC" ? null : zone
         each expressions as expression {
             let schedule = cron.parse(expression) !!
-            let start = time.DateTime.new_in(zone, 2026, 1, 1) !!
+            let start = time.DateTime.new_in_zone(zone, 2026, 1, 1) !!
             let at = start
             let started = time.mono_ns()
             let i: uint = 0

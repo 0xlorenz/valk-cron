@@ -4,7 +4,7 @@ Cron expressions and a job scheduler for [Valk](https://valk-lang.dev): the next
 times of an expression in any time zone, zero-allocation Unix timestamp & batch APIs, and jobs
 that run on them in coroutines. Purely written in Valk.
 
-Requires Valk 0.10.0 or newer.
+Requires Valk 0.11.0 or newer.
 
 ## Install
 
@@ -20,7 +20,7 @@ use valk.time
 
 let schedule = cron.parse("30 9 * * MON-FRI") ! panic(E.message)
 let zone = time.zone("Europe/Amsterdam") ! panic("Unknown zone")
-let now = time.DateTime.now_in(zone)
+let now = time.DateTime.now_in_zone(zone)
 
 let next = schedule.next(now)               // ?DateTime, strictly after `now`, in its zone
 let prev = schedule.prev(now)               // ?DateTime, strictly before `now`
