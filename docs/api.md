@@ -24,7 +24,7 @@ Namespaces: [main](#main)
 // The times a schedule matches between two bounds inclusive, from `Schedule.between`, for `each`.
 + class Between {
     // Returns the next matching time within the range; throws `end` once past the upper bound.
-    + fn _next(index: uint) DateTime !IterError
+    + fn _each_next(index: uint) DateTime !IterError
 }
 ```
 
@@ -88,7 +88,7 @@ Namespaces: [main](#main)
 // The times a schedule matches before a start, latest first, from `Schedule.previous`, for `each`.
 + class Previous {
     // Returns the previous time; throws `end` before the year 1.
-    + fn _next(index: uint) DateTime !IterError
+    + fn _each_next(index: uint) DateTime !IterError
 }
 ```
 
@@ -176,6 +176,6 @@ Namespaces: [main](#main)
 // The times a schedule matches after a start, from `Schedule.upcoming`, for `each`.
 + class Upcoming {
     // Returns the next time; throws `end` after the last one before the year 10000.
-    + fn _next(index: uint) DateTime !IterError
+    + fn _each_next(index: uint) DateTime !IterError
 }
 ```
