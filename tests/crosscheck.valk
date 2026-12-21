@@ -3,7 +3,7 @@ use valk.time
 
 fn unix_list(text: String) Array[int] {
     let list = Array[int]{}
-    each text.split(",") as part : list.append(part.to_int() !? 0)
+    each text.split(",") as part : list.append(part.to_int() ! 0)
     return list
 }
 
@@ -18,7 +18,7 @@ test "next and prev match croniter" {
             failures++
             continue
         }
-        let start = time.DateTime.from_unix_seconds(parts[2].to_int() !? 0) !!
+        let start = time.DateTime.from_unix_seconds(parts[2].to_int() ! 0) !!
         let schedule = cron.parse(expression) ! {
             println(E.message)
             failures++

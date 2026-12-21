@@ -864,7 +864,7 @@ fn empty_day_cache() DayCache $inline {
     cache: DayCache
 
     /// Returns the next time; throws `end` after the last one before the year 10000.
-    + fn _next(index: uint) time.DateTime !IterError {
+    + fn _each_next(index: uint) time.DateTime !IterError {
         if this.done : throw .end
         let fixed = this.fixed_offset
         let cache = this.cache
@@ -900,7 +900,7 @@ fn empty_day_cache() DayCache $inline {
     cache: DayCache
 
     /// Returns the previous time; throws `end` before the year 1.
-    + fn _next(index: uint) time.DateTime !IterError {
+    + fn _each_next(index: uint) time.DateTime !IterError {
         if this.done : throw .end
         let fixed = this.fixed_offset
         let cache = this.cache
@@ -937,7 +937,7 @@ fn empty_day_cache() DayCache $inline {
     cache: DayCache
 
     /// Returns the next matching time within the range; throws `end` once past the upper bound.
-    + fn _next(index: uint) time.DateTime !IterError {
+    + fn _each_next(index: uint) time.DateTime !IterError {
         if this.done || this.cursor > this.end {
             this.done = true
             throw .end
