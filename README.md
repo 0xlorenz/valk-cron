@@ -191,3 +191,7 @@ started.
 `make bench` runs the benchmark and `make docs` regenerates the API documentation.
 `python3 tests/crosscheck.py` (needs `pip install croniter`) regenerates
 `tests/croniter-samples.valk`, the next and previous times of a thousand expressions by croniter.
+
+## License
+
+[MIT](LICENSE).
