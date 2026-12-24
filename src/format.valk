@@ -1,0 +1,839 @@
+use valk.io
+
+value ALL_SIXTY (0x0FFF_FFFF_FFFF_FFFF)
+
+struct FormatWriter {
+    bb: ?ByteBuffer
+    out: ?io.Writer
+    scratch: [u8 x 256]
+    pos: uint
+    written: uint
+
+    fn write_byte(b: u8) !io.IoError {
+        let bb = this.bb
+        if isset(bb) {
+            bb.write_byte(b)
+            this.written++
+            return
+        }
+        if this.pos >= 256 : this.flush() !>
+        this.scratch[this.pos] = b
+        this.pos++
+        this.written++
+    }
+
+    fn write_bytes(data: local &[u8]) !io.IoError {
+        if data.length == 0 : return
+        let bb = this.bb
+        if isset(bb) {
+            bb.write(data)
+            this.written += data.length
+            return
+        }
+        let w = this.out
+        if !isset(w) : return
+        if this.pos + data.length <= 256 {
+            let i: uint = 0
+            while i < data.length {
+                this.scratch[this.pos + i] = data[i]
+                i++
+            }
+            this.pos += data.length
+            this.written += data.length
+            return
+        }
+        this.flush() !>
+        if data.length >= 256 {
+            io.write_all(w, data) !>
+            this.written += data.length
+            return
+        }
+        let i: uint = 0
+        while i < data.length {
+            this.scratch[i] = data[i]
+            i++
+        }
+        this.pos = data.length
+        this.written += data.length
+    }
+
+    fn write_str(s: String) !io.IoError {
+        this.write_bytes(s.view()) !>
+    }
+
+    fn write_uint(value: uint) !io.IoError {
+        if value == 0 {
+            this.write_byte('0') !>
+            return
+        }
+        let digits: [u8 x 24] = @undefined
+        let count: uint = 0
+        let v = value
+        while v > 0 {
+            digits[count] = ('0' + (v % 10).to(u8))
+            count++
+            v /= 10
+        }
+        let buf: [u8 x 24] = @undefined
+        let i: uint = 0
+        while i < count {
+            buf[i] = digits[count - 1 - i]
+            i++
+        }
+        this.write_bytes(&buf[0 .. count]) !>
+    }
+
+    fn write_two_digits(value: uint) !io.IoError {
+        let buf: [u8 x 2] = .{ ('0' + (value / 10 % 10).to(u8)), ('0' + (value % 10).to(u8)) }
+        this.write_bytes(&buf[0 .. 2]) !>
+    }
+
+    fn flush() !io.IoError {
+        if this.pos == 0 : return
+        let w = this.out
+        if isset(w) {
+            io.write_all(w, &this.scratch[0 .. this.pos]) !>
+        }
+        this.pos = 0
+    }
+}
+
+fn new_format_writer(out: io.Writer) FormatWriter {
+    let bb: ?ByteBuffer = null
+    let generic: ?io.Writer = null
+    match out {
+        ByteBuffer as b => { bb = b }
+        default => { generic = out }
+    }
+    return FormatWriter {
+        bb: bb
+        out: generic
+        scratch: .{ 0... }
+        pos: 0
+        written: 0
+    }
+}
+
+fn write_canonical_into(s: Schedule, out: io.Writer) uint !io.IoError {
+    let fw = new_format_writer(out)
+    let tz = s.zone
+    if isset(tz) {
+        fw.write_str("CRON_TZ=") !>
+        fw.write_str(tz.name) !>
+        fw.write_byte(' ') !>
+    }
+    if s.interval_seconds > 0 {
+        fw.write_str("@every ") !>
+        write_compact_duration(&fw, s.interval_seconds.to(uint)) !>
+        fw.flush() !>
+        return fw.written
+    }
+
+    let include_seconds = s.has_year_filter || s.seconds != 1
+    if include_seconds {
+        write_mask_field(&fw, s.seconds, 0, 59, false) !>
+        fw.write_byte(' ') !>
+    }
+    write_mask_field(&fw, s.minutes, 0, 59, false) !>
+    fw.write_byte(' ') !>
+    write_mask_field(&fw, s.hours, 0, 23, false) !>
+    fw.write_byte(' ') !>
+
+    // Preserve Vixie OR vs AND semantics across DOM and DOW
+    let all_dom_or_dow = !s.dom_star && !s.dow_star && (s.days == ALL_DAYS || s.weekdays == ALL_WEEKDAYS)
+    if all_dom_or_dow {
+        fw.write_byte('*') !>
+        fw.write_byte(' ') !>
+        write_mask_field(&fw, s.months, 1, 12, false) !>
+        fw.write_byte(' ') !>
+        fw.write_byte('*') !>
+    } else {
+        write_dom_canonical(&fw, s) !>
+        fw.write_byte(' ') !>
+        write_mask_field(&fw, s.months, 1, 12, false) !>
+        fw.write_byte(' ') !>
+        write_dow_canonical(&fw, s) !>
+    }
+
+    if s.has_year_filter {
+        fw.write_byte(' ') !>
+        write_years_canonical(&fw, s) !>
+    }
+    fw.flush() !>
+    return fw.written
+}
+
+fn write_compact_duration(fw: local mut &FormatWriter, total_sec: uint) !io.IoError {
+    let rem = total_sec
+    let weeks = rem / 604_800
+    rem %= 604_800
+    let days = rem / 86_400
+    rem %= 86_400
+    let hours = rem / 3_600
+    rem %= 3_600
+    let minutes = rem / 60
+    let seconds = rem % 60
+    if weeks > 0 {
+        fw.write_uint(weeks) !>
+        fw.write_byte('w') !>
+    }
+    if days > 0 {
+        fw.write_uint(days) !>
+        fw.write_byte('d') !>
+    }
+    if hours > 0 {
+        fw.write_uint(hours) !>
+        fw.write_byte('h') !>
+    }
+    if minutes > 0 {
+        fw.write_uint(minutes) !>
+        fw.write_byte('m') !>
+    }
+    if seconds > 0 || total_sec == 0 {
+        fw.write_uint(seconds) !>
+        fw.write_byte('s') !>
+    }
+}
+
+fn write_dom_canonical(fw: local mut &FormatWriter, s: Schedule) !io.IoError {
+    if s.days == ALL_DAYS && s.last_days == 0 && s.near_weekdays == 0 && !s.last_weekday {
+        fw.write_byte('*') !>
+        return
+    }
+    let first = true
+    let need_star = s.dom_star && !s.dow_star
+    if s.days != 0 {
+        write_mask_field(fw, s.days, 1, 31, need_star) !>
+        first = false
+    }
+    let bits = s.last_days
+    while bits != 0 {
+        let k = bits.trailing_zeros()
+        bits &= bits - 1
+        if !first : fw.write_byte(',') !>
+        first = false
+        if k == 0 {
+            fw.write_byte('L') !>
+        } else {
+            fw.write_str("L-") !>
+            fw.write_uint(k) !>
+        }
+    }
+    bits = s.near_weekdays
+    while bits != 0 {
+        let n = bits.trailing_zeros()
+        bits &= bits - 1
+        if !first : fw.write_byte(',') !>
+        first = false
+        fw.write_uint(n) !>
+        fw.write_byte('W') !>
+    }
+    if s.last_weekday {
+        if !first : fw.write_byte(',') !>
+        fw.write_str("LW") !>
+    }
+}
+
+fn write_dow_canonical(fw: local mut &FormatWriter, s: Schedule) !io.IoError {
+    if s.weekdays == ALL_WEEKDAYS && s.last_of == 0 && s.nth == 0 {
+        fw.write_byte('*') !>
+        return
+    }
+    let first = true
+    let need_star = s.dow_star && !s.dom_star
+    if s.weekdays != 0 {
+        write_mask_field(fw, s.weekdays, 0, 6, need_star) !>
+        first = false
+    }
+    let bits = s.last_of
+    while bits != 0 {
+        let w = bits.trailing_zeros()
+        bits &= bits - 1
+        if !first : fw.write_byte(',') !>
+        first = false
+        fw.write_uint(w) !>
+        fw.write_byte('L') !>
+    }
+    bits = s.nth
+    while bits != 0 {
+        let b = bits.trailing_zeros()
+        bits &= bits - 1
+        if !first : fw.write_byte(',') !>
+        first = false
+        fw.write_uint(b / 5) !>
+        fw.write_byte('#') !>
+        fw.write_uint(b % 5 + 1) !>
+    }
+}
+
+fn write_years_canonical(fw: local mut &FormatWriter, s: Schedule) !io.IoError {
+    let yrs = s.years
+    if !isset(yrs) : return
+    let first = true
+    each yrs as r {
+        if !first : fw.write_byte(',') !>
+        first = false
+        if r.start == r.end {
+            fw.write_uint(r.start.to(uint)) !>
+        } else if r.start == 1 && r.end == 9999 && r.step > 1 {
+            fw.write_str("*/") !>
+            fw.write_uint(r.step.to(uint)) !>
+        } else {
+            fw.write_uint(r.start.to(uint)) !>
+            fw.write_byte('-') !>
+            fw.write_uint(r.end.to(uint)) !>
+            if r.step > 1 {
+                fw.write_byte('/') !>
+                fw.write_uint(r.step.to(uint)) !>
+            }
+        }
+    }
+}
+
+// Returns the uniform step > 0 if `mask` equals `min, min+step, ..., <= max`, else 0
+fn uniform_step(mask: u64, min: uint, max: uint) uint {
+    let full = bits_in_range(~0.to(u64), min, max)
+    if mask == full : return 1
+    if (mask >> min) & 1 == 0 : return 0
+    let count = mask.count_ones()
+    if count < 2 : return 0
+    let second = next_bit(mask, min + 1)
+    if second > max : return 0
+    let step = second - min
+    let expected: u64 = 0
+    let v = min
+    while v <= max {
+        expected |= 1.to(u64) << v
+        v += step
+    }
+    return expected == mask ? step : 0
+}
+
+fn step_mask_from(min: uint, max: uint, step: uint) u64 {
+    let m: u64 = 0
+    let v = min
+    while v <= max {
+        m |= 1.to(u64) << v
+        v += step
+    }
+    return m
+}
+
+fn write_mask_field(fw: local mut &FormatWriter, mask: u64, min: uint, max: uint, prefer_star: bool) !io.IoError {
+    let step = uniform_step(mask, min, max)
+    if step == 1 {
+        fw.write_byte('*') !>
+        return
+    }
+    if step > 1 {
+        fw.write_str("*/") !>
+        fw.write_uint(step) !>
+        return
+    }
+    let rem = mask
+    let first = true
+    if prefer_star && ((mask >> min) & 1 == 1) {
+        // Find a `*/k` subset of `mask` so the formatted field begins with `*`
+        let k: uint = 2
+        let span = max - min + 1
+        while k <= span {
+            let sm = step_mask_from(min, max, k)
+            if (sm & mask) == sm {
+                fw.write_str("*/") !>
+                fw.write_uint(k) !>
+                rem = mask & ~sm
+                first = false
+                break
+            }
+            k++
+        }
+    }
+    write_mask_runs(fw, rem, min, max, first) !>
+}
+
+fn write_mask_runs(fw: local mut &FormatWriter, mask: u64, min: uint, max: uint, first_in: bool) !io.IoError {
+    let first = first_in
+    let v = min
+    while v <= max {
+        let start = next_bit(mask, v)
+        if start > max : break
+        let end = start
+        while end < max && ((mask >> (end + 1)) & 1 == 1) : end++
+        if !first : fw.write_byte(',') !>
+        first = false
+        fw.write_uint(start) !>
+        if end > start {
+            fw.write_byte('-') !>
+            fw.write_uint(end) !>
+        }
+        v = end + 1
+    }
+}
+
+// ---------- Human-readable English description (`describe` / `describe_into`) ----------
+
+fn write_describe_into(s: Schedule, out: io.Writer) uint !io.IoError {
+    let fw = new_format_writer(out)
+    if s.interval_seconds > 0 {
+        fw.write_str("Every ") !>
+        write_english_duration(&fw, s.interval_seconds.to(uint)) !>
+        let tz = s.zone
+        if isset(tz) {
+            fw.write_str(", in ") !>
+            fw.write_str(tz.name) !>
+        }
+        fw.flush() !>
+        return fw.written
+    }
+
+    write_time_description(&fw, s) !>
+    write_day_description(&fw, s) !>
+    if s.months != ALL_MONTHS {
+        write_month_description(&fw, s.months) !>
+    }
+    if s.has_year_filter {
+        write_year_description(&fw, s) !>
+    }
+    let tz = s.zone
+    if isset(tz) {
+        fw.write_str(", in ") !>
+        fw.write_str(tz.name) !>
+    }
+    fw.flush() !>
+    return fw.written
+}
+
+fn write_english_duration(fw: local mut &FormatWriter, total_sec: uint) !io.IoError {
+    let weeks = total_sec / 604_800
+    let rem = total_sec % 604_800
+    let days = rem / 86_400
+    rem %= 86_400
+    let hours = rem / 3_600
+    rem %= 3_600
+    let minutes = rem / 60
+    let seconds = rem % 60
+
+    let parts: uint = 0
+    if weeks > 0 : parts++
+    if days > 0 : parts++
+    if hours > 0 : parts++
+    if minutes > 0 : parts++
+    if seconds > 0 : parts++
+
+    let emitted: uint = 0
+    if weeks > 0 {
+        write_unit_part(fw, weeks, "week", "weeks", parts, emitted) !>
+        emitted++
+    }
+    if days > 0 {
+        write_unit_part(fw, days, "day", "days", parts, emitted) !>
+        emitted++
+    }
+    if hours > 0 {
+        write_unit_part(fw, hours, "hour", "hours", parts, emitted) !>
+        emitted++
+    }
+    if minutes > 0 {
+        write_unit_part(fw, minutes, "minute", "minutes", parts, emitted) !>
+        emitted++
+    }
+    if seconds > 0 {
+        write_unit_part(fw, seconds, "second", "seconds", parts, emitted) !>
+    }
+}
+
+fn write_unit_part(fw: local mut &FormatWriter, val: uint, singular: String, plural: String, total_parts: uint, index: uint) !io.IoError {
+    if index > 0 {
+        if index + 1 == total_parts {
+            fw.write_str(total_parts == 2 ? " and " : ", and ") !>
+        } else {
+            fw.write_str(", ") !>
+        }
+    }
+    if val == 1 && total_parts == 1 {
+        fw.write_str(singular) !>
+        return
+    }
+    fw.write_uint(val) !>
+    fw.write_byte(' ') !>
+    fw.write_str(val == 1 ? singular : plural) !>
+}
+
+fn write_time_description(fw: local mut &FormatWriter, s: Schedule) !io.IoError {
+    let all_sec = s.seconds == ALL_SIXTY
+    let zero_sec = s.seconds == 1
+    let all_min = s.minutes == ALL_SIXTY
+    let all_hr = s.hours == ALL_HOURS
+    let sec_count = s.seconds.count_ones()
+    let min_count = s.minutes.count_ones()
+    let hr_count = s.hours.count_ones()
+    let sec_step = uniform_step(s.seconds, 0, 59)
+    let min_step = uniform_step(s.minutes, 0, 59)
+    let hr_step = uniform_step(s.hours, 0, 23)
+
+    // Single exact clock time: At HH:MM or At HH:MM:SS
+    if hr_count == 1 && min_count == 1 && sec_count == 1 {
+        fw.write_str("At ") !>
+        fw.write_two_digits(s.hours.trailing_zeros()) !>
+        fw.write_byte(':') !>
+        fw.write_two_digits(s.minutes.trailing_zeros()) !>
+        if !zero_sec {
+            fw.write_byte(':') !>
+            fw.write_two_digits(s.seconds.trailing_zeros()) !>
+        }
+        return
+    }
+
+    // Sub-minute schedules
+    if !zero_sec {
+        if all_sec {
+            fw.write_str("Every second") !>
+        } else if sec_step > 1 {
+            fw.write_str("Every ") !>
+            fw.write_uint(sec_step) !>
+            fw.write_str(" seconds") !>
+        } else {
+            fw.write_str("At second ") !>
+            write_num_list(fw, s.seconds, 0, 59) !>
+        }
+        if !all_min {
+            if min_step > 1 {
+                fw.write_str(", every ") !>
+                fw.write_uint(min_step) !>
+                fw.write_str(" minutes") !>
+            } else {
+                fw.write_str(", past minute ") !>
+                write_num_list(fw, s.minutes, 0, 59) !>
+            }
+        }
+        if !all_hr {
+            write_hour_qualifier(fw, s.hours, hr_step) !>
+        }
+        return
+    }
+
+    // Whole-minute schedules (`seconds == {0}`)
+    if all_min && all_hr {
+        fw.write_str("Every minute") !>
+        return
+    }
+    if min_step > 1 && all_hr {
+        fw.write_str("Every ") !>
+        fw.write_uint(min_step) !>
+        fw.write_str(" minutes") !>
+        return
+    }
+    if s.minutes == 1 && all_hr {
+        fw.write_str("Every hour") !>
+        return
+    }
+    if s.minutes == 1 && hr_step > 1 {
+        fw.write_str("Every ") !>
+        fw.write_uint(hr_step) !>
+        fw.write_str(" hours") !>
+        return
+    }
+    if all_min {
+        fw.write_str("Every minute") !>
+        write_hour_qualifier(fw, s.hours, hr_step) !>
+        return
+    }
+    if min_step > 1 {
+        fw.write_str("Every ") !>
+        fw.write_uint(min_step) !>
+        fw.write_str(" minutes") !>
+        write_hour_qualifier(fw, s.hours, hr_step) !>
+        return
+    }
+    if s.minutes == 1 {
+        fw.write_str("At the start of hour ") !>
+        write_num_list(fw, s.hours, 0, 23) !>
+        return
+    }
+    fw.write_str("At ") !>
+    write_num_list(fw, s.minutes, 0, 59) !>
+    fw.write_str(" minutes past the hour") !>
+    if !all_hr {
+        write_hour_qualifier(fw, s.hours, hr_step) !>
+    }
+}
+
+fn write_hour_qualifier(fw: local mut &FormatWriter, hours: u64, hr_step: uint) !io.IoError {
+    if hr_step > 1 {
+        fw.write_str(", every ") !>
+        fw.write_uint(hr_step) !>
+        fw.write_str(" hours") !>
+        return
+    }
+    let lo = hours.trailing_zeros()
+    let hi = 63 - hours.leading_zeros()
+    let expected = bits_in_range(~0.to(u64), lo, hi)
+    if hours == expected && hi > lo {
+        fw.write_str(", between ") !>
+        fw.write_two_digits(lo) !>
+        fw.write_str(":00 and ") !>
+        fw.write_two_digits(hi) !>
+        fw.write_str(":59") !>
+        return
+    }
+    fw.write_str(", past hour ") !>
+    write_num_list(fw, hours, 0, 23) !>
+}
+
+fn write_day_description(fw: local mut &FormatWriter, s: Schedule) !io.IoError {
+    let dom_any = s.days == ALL_DAYS && s.last_days == 0 && s.near_weekdays == 0 && !s.last_weekday
+    let dow_any = s.weekdays == ALL_WEEKDAYS && s.last_of == 0 && s.nth == 0
+    if dom_any && dow_any : return
+    if !s.dom_star && !s.dow_star && (dom_any || dow_any) : return
+
+    if !dom_any && dow_any {
+        fw.write_str(", ") !>
+        write_dom_phrase(fw, s) !>
+        return
+    }
+    if dom_any && !dow_any {
+        fw.write_str(", ") !>
+        write_dow_phrase(fw, s) !>
+        return
+    }
+    fw.write_str(", ") !>
+    write_dom_phrase(fw, s) !>
+    fw.write_str(s.dom_star || s.dow_star ? ", and " : ", or ") !>
+    write_dow_phrase(fw, s) !>
+}
+
+fn write_dom_phrase(fw: local mut &FormatWriter, s: Schedule) !io.IoError {
+    let first = true
+    if s.days != 0 {
+        let step = uniform_step(s.days, 1, 31)
+        if step > 1 {
+            fw.write_str("every ") !>
+            fw.write_uint(step) !>
+            fw.write_str(" days") !>
+        } else {
+            fw.write_str("on day ") !>
+            write_num_list(fw, s.days, 1, 31) !>
+            fw.write_str(" of the month") !>
+        }
+        first = false
+    }
+    let bits = s.last_days
+    while bits != 0 {
+        let k = bits.trailing_zeros()
+        bits &= bits - 1
+        if !first : fw.write_str(", and ") !>
+        first = false
+        if k == 0 {
+            fw.write_str("on the last day of the month") !>
+        } else if k == 1 {
+            fw.write_str("1 day before the last day of the month") !>
+        } else {
+            fw.write_uint(k) !>
+            fw.write_str(" days before the last day of the month") !>
+        }
+    }
+    bits = s.near_weekdays
+    while bits != 0 {
+        let n = bits.trailing_zeros()
+        bits &= bits - 1
+        if !first : fw.write_str(", and ") !>
+        first = false
+        fw.write_str("on the weekday nearest day ") !>
+        fw.write_uint(n) !>
+        fw.write_str(" of the month") !>
+    }
+    if s.last_weekday {
+        if !first : fw.write_str(", and ") !>
+        fw.write_str("on the last weekday of the month") !>
+    }
+}
+
+fn write_dow_phrase(fw: local mut &FormatWriter, s: Schedule) !io.IoError {
+    let first = true
+    if s.weekdays != 0 {
+        let lo = s.weekdays.trailing_zeros()
+        let hi = 63 - s.weekdays.leading_zeros()
+        let expected = bits_in_range(~0.to(u64), lo, hi)
+        if s.weekdays == expected && hi > lo {
+            fw.write_str(weekday_name(lo)) !>
+            fw.write_str(" through ") !>
+            fw.write_str(weekday_name(hi)) !>
+        } else {
+            fw.write_str("on ") !>
+            write_weekday_list(fw, s.weekdays) !>
+        }
+        first = false
+    }
+    let bits = s.last_of
+    while bits != 0 {
+        let w = bits.trailing_zeros()
+        bits &= bits - 1
+        if !first : fw.write_str(", and ") !>
+        first = false
+        fw.write_str("on the last ") !>
+        fw.write_str(weekday_name(w)) !>
+        fw.write_str(" of the month") !>
+    }
+    bits = s.nth
+    while bits != 0 {
+        let b = bits.trailing_zeros()
+        bits &= bits - 1
+        if !first : fw.write_str(", and ") !>
+        first = false
+        fw.write_str("on the ") !>
+        fw.write_str(ordinal_name(b % 5 + 1)) !>
+        fw.write_byte(' ') !>
+        fw.write_str(weekday_name(b / 5)) !>
+        fw.write_str(" of the month") !>
+    }
+}
+
+fn write_month_description(fw: local mut &FormatWriter, months: u64) !io.IoError {
+    let count = months.count_ones()
+    if count == 1 {
+        fw.write_str(", only in ") !>
+        fw.write_str(month_name(months.trailing_zeros())) !>
+        return
+    }
+    let lo = months.trailing_zeros()
+    let hi = 63 - months.leading_zeros()
+    let expected = bits_in_range(~0.to(u64), lo, hi)
+    if months == expected && hi > lo {
+        fw.write_str(", ") !>
+        fw.write_str(month_name(lo)) !>
+        fw.write_str(" through ") !>
+        fw.write_str(month_name(hi)) !>
+        return
+    }
+    fw.write_str(", in ") !>
+    let emitted: uint = 0
+    let bits = months
+    while bits != 0 {
+        let m = bits.trailing_zeros()
+        bits &= bits - 1
+        if emitted > 0 {
+            if emitted + 1 == count {
+                fw.write_str(count == 2 ? " and " : ", and ") !>
+            } else {
+                fw.write_str(", ") !>
+            }
+        }
+        fw.write_str(month_name(m)) !>
+        emitted++
+    }
+}
+
+fn write_year_description(fw: local mut &FormatWriter, s: Schedule) !io.IoError {
+    let yrs = s.years
+    if !isset(yrs) : return
+    fw.write_str(", ") !>
+    let first = true
+    each yrs as r {
+        if !first : fw.write_str(", and ") !>
+        first = false
+        if r.start == r.end {
+            fw.write_str("in ") !>
+            fw.write_uint(r.start.to(uint)) !>
+        } else if r.step == 1 {
+            fw.write_str("in ") !>
+            fw.write_uint(r.start.to(uint)) !>
+            fw.write_str(" through ") !>
+            fw.write_uint(r.end.to(uint)) !>
+        } else {
+            fw.write_str("every ") !>
+            fw.write_uint(r.step.to(uint)) !>
+            fw.write_str(" years from ") !>
+            fw.write_uint(r.start.to(uint)) !>
+            fw.write_str(" through ") !>
+            fw.write_uint(r.end.to(uint)) !>
+        }
+    }
+}
+
+fn write_num_list(fw: local mut &FormatWriter, mask: u64, min: uint, max: uint) !io.IoError {
+    // Count contiguous runs first for proper "and" joining
+    let runs: uint = 0
+    let v = min
+    while v <= max {
+        let s = next_bit(mask, v)
+        if s > max : break
+        let e = s
+        while e < max && ((mask >> (e + 1)) & 1 == 1) : e++
+        runs++
+        v = e + 1
+    }
+    let idx: uint = 0
+    v = min
+    while v <= max {
+        let s = next_bit(mask, v)
+        if s > max : break
+        let e = s
+        while e < max && ((mask >> (e + 1)) & 1 == 1) : e++
+        if idx > 0 {
+            if idx + 1 == runs {
+                fw.write_str(runs == 2 ? " and " : ", and ") !>
+            } else {
+                fw.write_str(", ") !>
+            }
+        }
+        fw.write_uint(s) !>
+        if e > s {
+            fw.write_str(" through ") !>
+            fw.write_uint(e) !>
+        }
+        idx++
+        v = e + 1
+    }
+}
+
+fn write_weekday_list(fw: local mut &FormatWriter, weekdays: u64) !io.IoError {
+    let count = weekdays.count_ones()
+    let idx: uint = 0
+    let bits = weekdays
+    while bits != 0 {
+        let w = bits.trailing_zeros()
+        bits &= bits - 1
+        if idx > 0 {
+            if idx + 1 == count {
+                fw.write_str(count == 2 ? " and " : ", and ") !>
+            } else {
+                fw.write_str(", ") !>
+            }
+        }
+        fw.write_str(weekday_name(w)) !>
+        idx++
+    }
+}
+
+fn weekday_name(w: uint) String {
+    if w == 0 : return "Sunday"
+    if w == 1 : return "Monday"
+    if w == 2 : return "Tuesday"
+    if w == 3 : return "Wednesday"
+    if w == 4 : return "Thursday"
+    if w == 5 : return "Friday"
+    return "Saturday"
+}
+
+fn month_name(m: uint) String {
+    if m == 1 : return "January"
+    if m == 2 : return "February"
+    if m == 3 : return "March"
+    if m == 4 : return "April"
+    if m == 5 : return "May"
+    if m == 6 : return "June"
+    if m == 7 : return "July"
+    if m == 8 : return "August"
+    if m == 9 : return "September"
+    if m == 10 : return "October"
+    if m == 11 : return "November"
+    return "December"
+}
+
+fn ordinal_name(n: uint) String {
+    if n == 1 : return "1st"
+    if n == 2 : return "2nd"
+    if n == 3 : return "3rd"
+    if n == 4 : return "4th"
+    return "5th"
+}

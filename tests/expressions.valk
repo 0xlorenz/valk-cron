@@ -87,9 +87,9 @@ test "matches" {
 }
 
 test "errors" {
-    assert(check(parse_error("* * * *"), "syntax: Invalid cron expression \"* * * *\": it has 4 fields, where 5 or 6 are expected"))
-    assert(check(parse_error("* * * * * * *"), "syntax: Invalid cron expression \"* * * * * * *\": it has 7 fields, where 5 or 6 are expected"))
-    assert(check(parse_error(""), "syntax: Invalid cron expression \"\": it has 0 fields, where 5 or 6 are expected"))
+    assert(check(parse_error("* * * *"), "syntax: Invalid cron expression \"* * * *\": it has 4 fields, where 5, 6 or 7 are expected"))
+    assert(check(parse_error("* * * * * * * *"), "syntax: Invalid cron expression \"* * * * * * * *\": it has 8 fields, where 5, 6 or 7 are expected"))
+    assert(check(parse_error(""), "syntax: Invalid cron expression \"\": it has 0 fields, where 5, 6 or 7 are expected"))
     assert(check(parse_error("60 * * * *"), "range: Invalid cron expression \"60 * * * *\": minute 60 is out of range 0-59"))
     assert(check(parse_error("0 24 * * *"), "range: Invalid cron expression \"0 24 * * *\": hour 24 is out of range 0-23"))
     assert(check(parse_error("0 0 0 * *"), "range: Invalid cron expression \"0 0 0 * *\": day of month 0 is out of range 1-31"))
@@ -103,7 +103,7 @@ test "errors" {
     assert(check(parse_error("0 0 L-31 * *"), "range: Invalid cron expression \"0 0 L-31 * *\": the offset in L-31 must be 1 to 30"))
     assert(check(parse_error("0 L * * *"), "syntax: Invalid cron expression \"0 L * * *\": 'L' is not allowed in the hour field"))
     assert(check(parse_error("? * * * *"), "syntax: Invalid cron expression \"? * * * *\": '?' is only allowed in the day fields"))
-    assert(check(parse_error("@every 5m"), "syntax: Invalid cron expression \"@every 5m\": unknown macro @every"))
+    assert(check(parse_error("@reboot"), "syntax: Invalid cron expression \"@reboot\": unknown macro @reboot"))
     assert(check(parse_error("@daily 5"), "syntax: Invalid cron expression \"@daily 5\": a macro stands alone"))
     assert(check(parse_error("0 0 30 2 *"), "impossible: Invalid cron expression \"0 0 30 2 *\": no date matches it"))
     assert(check(parse_error("0 0 31 4,6,9,11 *"), "impossible: Invalid cron expression \"0 0 31 4,6,9,11 *\": no date matches it"))

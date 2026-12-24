@@ -1,0 +1,405 @@
+use cron
+use valk.sync
+use valk.time
+
+class Box {
+    count: uint (0)
+    errors: uint (0)
+    last_err: String ("")
+    before_count: uint (0)
+    after_count: uint (0)
+    events: Array[String] (.{})
+}
+
+test "FakeClock and deterministic run_once" {
+    let start = time.DateTime.from_iso8601("2026-10-04T08:59:00Z") !!
+    let clock = cron.FakeClock.new(start)
+    let scheduler = cron.Scheduler.new(time.utc(), clock)
+    let box = Box {}
+
+    let job = scheduler.add("0 9 * * *", fn() { box.count++ }, "morning") !!
+    assert(show(job.next_run() ?? panic("no next")) == "2026-10-04 09:00:00 +00:00")
+
+    // Before 09:00: nothing fires
+    assert(scheduler.run_once() == 0)
+    assert(box.count == 0)
+
+    // Advance to 09:00: fires once, next_run moves to next day
+    clock.advance(time.Duration.of_minutes(1))
+    assert(scheduler.run_once() == 1)
+    assert(box.count == 1 && job.runs == 1)
+    assert(show(job.last_run() ?? panic("no last")) == "2026-10-04 09:00:00 +00:00")
+    assert(show(job.next_run() ?? panic("no next")) == "2026-10-05 09:00:00 +00:00")
+
+    // Calling run_once again at same time does not double-fire
+    assert(scheduler.run_once() == 0)
+    assert(box.count == 1)
+
+    // Backward clock jump recomputes due time
+    clock.set(time.DateTime.from_iso8601("2026-10-03T08:00:00Z") !!)
+    assert(scheduler.run_once() == 0)
+    assert(show(job.next_run() ?? panic("no next")) == "2026-10-03 09:00:00 +00:00")
+    clock.advance(time.Duration.of_hours(1))
+    assert(scheduler.run_once() == 1)
+    assert(box.count == 2)
+}
+
+test "CRON_TZ in scheduler jobs and explicit zone override" {
+    let clock = cron.FakeClock.new(time.DateTime.from_iso8601("2026-10-04T07:00:00Z") !!)
+    let scheduler = cron.Scheduler.new(time.utc(), clock)
+    let box = Box {}
+
+    // 09:30 Europe/Amsterdam (+02:00) == 07:30 UTC
+    let j1 = scheduler.add("CRON_TZ=Europe/Amsterdam 30 9 * * *", fn() { box.count++ }, "ams") !!
+    assert(j1.zone.name == "Europe/Amsterdam")
+    assert(show(j1.next_run() ?? panic("none")) == "2026-10-04 09:30:00 +02:00")
+
+    // Explicit zone argument overrides CRON_TZ
+    let j2 = scheduler.add("CRON_TZ=Europe/Amsterdam 30 9 * * *", fn() {}, "utc_override", time.utc()) !!
+    assert(j2.zone.name == "UTC")
+    assert(show(j2.next_run() ?? panic("none")) == "2026-10-04 09:30:00 +00:00")
+
+    clock.advance(time.Duration.of_minutes(30))
+    assert(scheduler.run_once() == 1)
+    assert(box.count == 1)
+}
+
+test "tags, JobInfo, list_jobs, job_info and Scheduler.trigger" {
+    let clock = cron.FakeClock.from_unix_seconds(1_791_100_000)
+    let scheduler = cron.Scheduler.new(time.utc(), clock)
+    let box = Box {}
+
+    let j1 = scheduler.add("*/5 * * * *", fn() { box.count++ }, "billing_a") !!
+    let j2 = scheduler.add("*/10 * * * *", fn() { box.count++ }, "billing_b") !!
+    let j3 = scheduler.add("0 * * * *", fn() { box.count++ }, "cleanup") !!
+
+    j1.add_tag("billing")
+    j1.add_tag("billing") // duplicate ignored
+    j1.add_tag("")        // empty ignored
+    j1.add_tag("critical")
+    j2.add_tag("billing")
+    j3.add_tag("maintenance")
+
+    assert(j1.tags.length == 2)
+    assert(j1.has_tag("billing".view()) && j1.has_tag("critical".view()))
+    assert(!j1.has_tag("maintenance".view()))
+    assert(scheduler.jobs_by_tag("billing".view()).length == 2)
+    assert(scheduler.jobs_by_tag("critical".view()).length == 1)
+    assert(scheduler.jobs_by_tag("missing".view()).length == 0)
+
+    // pause_by_tag / resume_by_tag
+    assert(scheduler.pause_by_tag("billing".view()) == 2)
+    assert(scheduler.pause_by_tag("billing".view()) == 0)
+    assert(j1.is_paused() && j2.is_paused() && !j3.is_paused())
+    assert(scheduler.resume_by_tag("billing".view()) == 2)
+    assert(!j1.is_paused() && !j2.is_paused())
+
+    // remove_tag
+    assert(j1.remove_tag("critical".view()))
+    assert(!j1.remove_tag("critical".view()))
+    assert(j1.tags.length == 1)
+
+    // list_jobs & job_info snapshots
+    let all_info = scheduler.list_jobs()
+    assert(all_info.length == 3)
+    let info_opt = scheduler.job_info("billing_a")
+    let info = info_opt ?? panic("no info")
+    assert(info.name == "billing_a")
+    assert(info.expression == "*/5 * * * *")
+    assert(info.zone.name == "UTC")
+    assert(info.tags.length == 1 && info.tags[0] == "billing")
+    assert(!info.paused && !info.running && !info.removed)
+    assert(info.overlap_policy == .skip)
+    assert(info.misfire_policy == .fire_once)
+    assert(!isset(scheduler.job_info("nope")))
+
+    // Scheduler.trigger
+    assert(!scheduler.trigger("nope"))
+    let task = co fn() {
+        assert(scheduler.trigger("billing_a"))
+        time.sleep_ms(20)
+    }()
+    await task
+    assert(box.count == 1 && j1.runs == 1)
+    // Snapshot from before trigger is immutable
+    assert(info.runs == 0)
+    assert((scheduler.job_info("billing_a") ?? panic("no info")).runs == 1)
+
+    // remove_by_tag
+    assert(scheduler.remove_by_tag("billing".view()) == 2)
+    assert(scheduler.count() == 1)
+    assert(j1.is_removed() && j2.is_removed() && !j3.is_removed())
+}
+
+test "misfire policies: fire_once, skip, catch_up and misfire_limit" {
+    let base = time.DateTime.from_iso8601("2026-10-04T09:00:00Z") !!
+    let clock = cron.FakeClock.new(base)
+    let scheduler = cron.Scheduler.new(time.utc(), clock)
+
+    let b_once = Box {}
+    let b_skip_late = Box {}
+    let b_skip_ontime = Box {}
+    let b_catch = Box {}
+    let b_limited = Box {}
+
+    let j_once = scheduler.add("* * * * *", fn() { b_once.count++ }, "once") !!
+    j_once.misfire_policy = .fire_once
+
+    let j_skip_late = scheduler.add("* * * * *", fn() { b_skip_late.count++ }, "skip_late") !!
+    j_skip_late.misfire_policy = .skip
+
+    let j_catch = scheduler.add("* * * * *", fn() { b_catch.count++ }, "catch") !!
+    j_catch.misfire_policy = .catch_up
+
+    let j_limited = scheduler.add("* * * * *", fn() { b_limited.count++ }, "limited") !!
+    j_limited.misfire_policy = .catch_up
+    j_limited.misfire_limit = 2
+
+    // Jump 5 minutes and 30 seconds forward: missed 09:01, 09:02, 09:03, 09:04, 09:05 (all > 1s late)
+    clock.set(time.DateTime.from_iso8601("2026-10-04T09:05:30Z") !!)
+    scheduler.run_once()
+
+    assert(b_once.count == 1 && j_once.misfired == 5)
+    assert(show(j_once.next_run() ?? panic("none")) == "2026-10-04 09:06:00 +00:00")
+
+    assert(b_skip_late.count == 0 && j_skip_late.misfired == 5)
+    assert(show(j_skip_late.next_run() ?? panic("none")) == "2026-10-04 09:06:00 +00:00")
+
+    assert(b_catch.count == 5 && j_catch.misfired == 5)
+    assert(show(j_catch.next_run() ?? panic("none")) == "2026-10-04 09:06:00 +00:00")
+
+    assert(b_limited.count == 2 && j_limited.misfired == 2)
+    assert(show(j_limited.next_run() ?? panic("none")) == "2026-10-04 09:06:00 +00:00")
+
+    // Test skip when jumping to an exact on-time boundary (09:04:00): skips 09:01..09:03, fires 09:04
+    let clock2 = cron.FakeClock.new(base)
+    let sched2 = cron.Scheduler.new(time.utc(), clock2)
+    let j_skip_ot = sched2.add("* * * * *", fn() { b_skip_ontime.count++ }, "skip_ot") !!
+    j_skip_ot.misfire_policy = .skip
+    clock2.set(time.DateTime.from_iso8601("2026-10-04T09:04:00Z") !!)
+    sched2.run_once()
+    assert(b_skip_ontime.count == 1)
+    assert(j_skip_ot.misfired == 3)
+    assert(show(j_skip_ot.next_run() ?? panic("none")) == "2026-10-04 09:05:00 +00:00")
+}
+
+test "overlap policy queue_one executes one queued run after completion and skips extras" {
+    let scheduler = cron.Scheduler.new(time.utc())
+    let box = Box {}
+    let job = scheduler.add("0 0 1 1 *", fn() {
+        box.count++
+        time.sleep_ms(120)
+    }, "queued") !!
+    job.overlap_policy = .queue_one
+
+    let task = co fn() {
+        // Trigger 1: starts immediately
+        assert(job.trigger())
+        time.sleep_ms(20)
+        assert(job.is_running())
+        // Trigger 2 while busy: queued (returns false, not counted as skipped)
+        assert(!job.trigger())
+        assert(job.skipped == 0)
+        // Trigger 3 while busy and already queued: skipped
+        assert(!job.trigger())
+        assert(job.skipped == 1)
+        // Wait for both runs (initial + 1 queued) to finish
+        time.sleep_ms(300)
+    }()
+    await task
+
+    assert(box.count == 2)
+    assert(job.runs == 2)
+    assert(job.skipped == 1)
+    assert(!job.is_running())
+    assert(scheduler.active_runs() == 0)
+}
+
+test "max_runs, add_once and add_interval" {
+    let base = time.DateTime.from_iso8601("2026-10-04T09:00:00Z") !!
+    let clock = cron.FakeClock.new(base)
+    let scheduler = cron.Scheduler.new(time.utc(), clock)
+
+    // max_runs = 2
+    let b_max = Box {}
+    let j_max = scheduler.add("* * * * *", fn() { b_max.count++ }, "maxed") !!
+    j_max.max_runs = 2
+    assert(!j_max.is_done())
+
+    clock.advance(time.Duration.of_minutes(1))
+    assert(scheduler.run_once() == 1)
+    assert(b_max.count == 1 && !j_max.is_done() && isset(j_max.next_run()))
+
+    clock.advance(time.Duration.of_minutes(1))
+    assert(scheduler.run_once() == 1)
+    assert(b_max.count == 2 && j_max.is_done() && !isset(j_max.next_run()))
+
+    clock.advance(time.Duration.of_minutes(1))
+    assert(scheduler.run_once() == 0)
+    assert(!j_max.trigger())
+    assert(b_max.count == 2)
+
+    // add_once
+    let b_once = Box {}
+    let target = time.DateTime.from_iso8601("2026-10-04T09:10:00Z") !!
+    let j_once = scheduler.add_once(target, fn() { b_once.count++ }, "oneshot") !!
+    assert(j_once.max_runs == 1)
+    assert(show(j_once.next_run() ?? panic("none")) == "2026-10-04 09:10:00 +00:00")
+    clock.set(time.DateTime.from_iso8601("2026-10-04T09:09:59Z") !!)
+    assert(scheduler.run_once() == 0)
+    clock.advance_seconds(1)
+    assert(scheduler.run_once() == 1)
+    assert(b_once.count == 1 && j_once.is_done() && !isset(j_once.next_run()))
+    clock.advance(time.Duration.of_hours(1))
+    assert(scheduler.run_once() == 0)
+    assert(b_once.count == 1)
+
+    // add_interval
+    let b_iv = Box {}
+    let j_iv = scheduler.add_interval(time.Duration.of_seconds(30), fn() { b_iv.count++ }, "iv30") !!
+    assert(j_iv.schedule.expression == "@every 30s")
+    clock.advance_seconds(30)
+    assert(scheduler.run_once() == 1)
+    clock.advance_seconds(30)
+    assert(scheduler.run_once() == 1)
+    assert(b_iv.count == 2)
+
+    // Invalid intervals rejected
+    let bad_zero = false
+    scheduler.add_interval(time.Duration.of_seconds(0), fn() {}) ! {
+        assert(E is .range)
+        bad_zero = true
+    }
+    assert(bad_zero)
+    let bad_subsec = false
+    scheduler.add_interval(time.Duration.of_ms(500), fn() {}) ! {
+        assert(E is .range)
+        bad_subsec = true
+    }
+    assert(bad_subsec)
+}
+
+test "deterministic jitter does not drift schedule" {
+    let base = time.DateTime.from_iso8601("2026-10-04T09:00:00Z") !!
+    let c1 = cron.FakeClock.new(base)
+    let s1 = cron.Scheduler.new(time.utc(), c1)
+    s1.set_seed(12345)
+    let b1 = Box {}
+    let j1 = s1.add("* * * * *", fn() { b1.count++ }, "jit") !!
+    j1.set_jitter(time.Duration.of_seconds(10))
+
+    // Second identical scheduler with same seed produces exact same jitter timing
+    let c2 = cron.FakeClock.new(base)
+    let s2 = cron.Scheduler.new(time.utc(), c2)
+    s2.set_seed(12345)
+    let b2 = Box {}
+    let j2 = s2.add("* * * * *", fn() { b2.count++ }, "jit") !!
+    j2.jitter = time.Duration.of_seconds(10)
+
+    // Step second by second from 09:01:00 to 09:01:10 and record when each fires
+    let fire1: int = -1
+    let fire2: int = -1
+    let sec: int = 0
+    while sec <= 10 {
+        let t = time.DateTime.from_iso8601("2026-10-04T09:01:00Z") !!
+        c1.set_unix_seconds(t.unix_seconds() + sec)
+        c2.set_unix_seconds(t.unix_seconds() + sec)
+        if s1.run_once() == 1 : fire1 = sec
+        if s2.run_once() == 1 : fire2 = sec
+        sec++
+    }
+    assert(fire1 >= 0 && fire1 <= 10)
+    assert(fire1 == fire2)
+    assert(b1.count == 1 && b2.count == 1)
+    // Next due slot is strictly 09:02:00 (no drift!)
+    assert(show(j1.next_run() ?? panic("none")) == "2026-10-04 09:02:00 +00:00")
+}
+
+test "error hooks, fallible jobs and before/after run hooks" {
+    let base = time.DateTime.from_iso8601("2026-10-04T09:00:00Z") !!
+    let clock = cron.FakeClock.new(base)
+    let scheduler = cron.Scheduler.new(time.utc(), clock)
+    let box = Box {}
+
+    scheduler.on_before_run = fn(j: cron.Job) {
+        box.before_count++
+        box.events.append("before:" + j.name)
+    }
+    scheduler.on_after_run = fn(j: cron.Job, dur: time.Duration) {
+        box.after_count++
+        assert(dur.microseconds >= 0)
+        box.events.append("after:" + j.name)
+    }
+    scheduler.on_error = fn(j: cron.Job, msg: String) {
+        box.errors++
+        box.last_err = j.name + ":" + msg
+        box.events.append("sched_err:" + msg)
+    }
+
+    let job_err_count = Box {}
+    let job = scheduler.add_fallible("* * * * *", fn() !cron.JobError {
+        box.count++
+        if box.count == 1 : throw .failed("db timeout")
+    }, "sync") !!
+    job.on_error = fn(j: cron.Job, msg: String) {
+        job_err_count.count++
+        box.events.append("job_err:" + msg)
+    }
+
+    // Run 1: fails
+    clock.advance(time.Duration.of_minutes(1))
+    assert(scheduler.run_once() == 1)
+    assert(job.runs == 1 && job.errors == 1)
+    assert((job.last_error ?? "") == "db timeout")
+    assert(isset(job.last_duration))
+    assert(job_err_count.count == 1)
+    assert(box.errors == 1 && box.last_err == "sync:db timeout")
+    assert(box.before_count == 1 && box.after_count == 1)
+    assert(box.events.length == 4)
+    assert(box.events[0] == "before:sync")
+    assert(box.events[1] == "job_err:db timeout")
+    assert(box.events[2] == "sched_err:db timeout")
+    assert(box.events[3] == "after:sync")
+
+    // Run 2: succeeds, clears last_error while preserving cumulative errors count
+    clock.advance(time.Duration.of_minutes(1))
+    assert(scheduler.run_once() == 1)
+    assert(job.runs == 2 && job.errors == 1)
+    assert(!isset(job.last_error))
+    assert(box.before_count == 2 && box.after_count == 2)
+}
+
+test "graceful shutdown respects drain timeout" {
+    let scheduler = cron.Scheduler.new(time.utc())
+    let box = Box {}
+    let job = scheduler.add("* * * * * *", fn() {
+        box.count++
+        time.sleep_ms(600)
+        box.after_count++
+    }, "slow_drain") !!
+
+    let stop: atomic sync.CancelToken = sync.CancelToken.new() !!
+    let running = co scheduler.run(stop, time.Duration.of_ms(120))
+
+    // Wait until job actually starts
+    let waited: uint = 0
+    while box.count == 0 && waited < 2000 {
+        time.sleep_ms(15)
+        waited += 15
+    }
+    assert(box.count == 1 && job.is_running())
+
+    // Cancel and verify run() returns after ~120ms drain timeout instead of waiting full 600ms
+    let cancel_at = time.mono_ms()
+    stop.cancel()
+    await running !!
+    let elapsed = time.mono_ms() - cancel_at
+    assert(elapsed >= 100 && elapsed < 480)
+    assert(!scheduler.is_running())
+    assert(scheduler.active_runs() == 1)
+
+    // Let the detached slow job finish cleanly without crashing
+    time.sleep_ms(600)
+    assert(box.after_count == 1)
+    assert(scheduler.active_runs() == 0)
+}

@@ -1,46 +1,39 @@
+use valk.time
+
 value KIND_SECOND (0)
 value KIND_MINUTE (1)
 value KIND_HOUR (2)
 value KIND_DOM (3)
 value KIND_MONTH (4)
 value KIND_DOW (5)
+value KIND_YEAR (6)
 
 // Maximum cron expression length in bytes (protects against untrusted input DoS)
 value MAX_EXPRESSION_LENGTH (1024)
 // Maximum number of bytes quoted in error messages
 value MAX_ERROR_EXPR_LEN (128)
+// Maximum `@every` interval in seconds (1000 years)
+value MAX_INTERVAL_SECONDS (31_536_000_000)
+// Inline capacity for year ranges to keep `is_valid` allocation-free
+value INLINE_YEAR_CAP (16)
+
+struct YearRange {
+    start: int
+    end: int
+    step: int
+}
 
 struct FieldSpans {
     count: uint
-    s0: uint
-    l0: uint
-    s1: uint
-    l1: uint
-    s2: uint
-    l2: uint
-    s3: uint
-    l3: uint
-    s4: uint
-    l4: uint
-    s5: uint
-    l5: uint
+    starts: [uint x 7]
+    lens: [uint x 7]
 
-    fn start_at(index: uint) uint {
-        if index == 0 : return this.s0
-        if index == 1 : return this.s1
-        if index == 2 : return this.s2
-        if index == 3 : return this.s3
-        if index == 4 : return this.s4
-        return this.s5
+    fn start_at(index: uint) uint $inline {
+        return this.starts[index]
     }
 
-    fn len_at(index: uint) uint {
-        if index == 0 : return this.l0
-        if index == 1 : return this.l1
-        if index == 2 : return this.l2
-        if index == 3 : return this.l3
-        if index == 4 : return this.l4
-        return this.l5
+    fn len_at(index: uint) uint $inline {
+        return this.lens[index]
     }
 }
 
@@ -58,9 +51,18 @@ struct ParsedSchedule {
     nth: u64
     dom_star: bool
     dow_star: bool
+    interval_seconds: int
+    zone: ?time.Zone
+    has_year_filter: bool
+    min_year: int
+    max_year: int
+    inline_years: [YearRange x 16]
+    inline_year_count: uint
+    extra_years: ?Array[YearRange]
 }
 
 fn empty_parsed() ParsedSchedule {
+    let inline_years: [YearRange x 16] = @undefined
     return ParsedSchedule {
         seconds: 0
         minutes: 0
@@ -75,25 +77,35 @@ fn empty_parsed() ParsedSchedule {
         nth: 0
         dom_star: false
         dow_star: false
+        interval_seconds: 0
+        zone: null
+        has_year_filter: false
+        min_year: 1
+        max_year: 9999
+        inline_years: inline_years
+        inline_year_count: 0
+        extra_years: null
     }
 }
 
 /// Parses a cron expression.
 ///
-/// Five fields are `minute hour day-of-month month day-of-week`; six put `second` first. A field
-/// is a list of items split by `,`: `*`, a value, a range `1-5`, and either with a step,
-/// `*/15` or `0-30/10`; `5/15` means `5-59/15`. Months and weekdays also take names (`JAN`,
-/// `MON`), weekdays run from 0 (Sunday) to 7 (Sunday again), and a range may wrap around, as in
-/// `FRI-MON`. `?` is `*` for the day fields.
+/// Five fields are `minute hour day-of-month month day-of-week`; six put `second` first; seven
+/// add `year` (1-9999) at the end. An optional `CRON_TZ=<zone>` or `TZ=<zone>` prefix sets the
+/// schedule's time zone. A field is a list of items split by `,`: `*`, a value, a range `1-5`,
+/// and either with a step, `*/15` or `0-30/10`; `5/15` means `5-59/15`. Months and weekdays also
+/// take names (`JAN`, `MON`), weekdays run from 0 (Sunday) to 7 (Sunday again), and a range may
+/// wrap around, as in `FRI-MON`. `?` is `*` for the day fields.
 ///
 /// The day of the month also takes `L` (the last day), `L-3` (three days before it), `15W` (the
 /// weekday nearest to the 15th, within the month) and `LW` (the last weekday). The day of the
 /// week takes `5L` or `L5` (the last Friday) and `MON#2` (the second Monday).
 ///
 /// When both day fields are restricted a day matches either one, as in Vixie cron; when one
-/// of them starts with `*` or is `?`, a day must match both. The macros `@yearly`
-/// (`@annually`), `@monthly`, `@weekly`, `@daily` (`@midnight`) and `@hourly` stand for their
-/// usual expressions. Standard ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) separates fields.
+/// of them starts with `*` or is `?`, a day must match both. The macros `@yearly` (`@annually`),
+/// `@monthly`, `@weekly`, `@daily` (`@midnight`), `@hourly`, and `@every <duration>` (e.g.
+/// `@every 5m`, `@every 1h30m`) are supported. Standard ASCII whitespace (`' '`, `'\t'`, `'\r'`,
+/// `'\n'`) separates fields.
 ///
 /// Throws `syntax` or `range` with a message that names the problem, and `impossible` for an
 /// expression no date can match, such as `0 0 30 2 *`. Expressions longer than 1024 bytes are
@@ -113,7 +125,8 @@ fn empty_parsed() ParsedSchedule {
     return build_schedule(expression.to_string(), &parsed)
 }
 
-/// Returns whether `expression` is a valid, matchable cron expression without heap allocations.
+/// Returns whether `expression` is a valid, matchable cron expression without heap allocations
+/// (for expressions without a `CRON_TZ=`/`TZ=` prefix and with at most 16 year ranges).
 + fn is_valid(expression: local &[u8]) bool {
     let parsed = empty_parsed()
     parse_core(expression, &parsed, false) ! return false
@@ -124,8 +137,23 @@ fn build_schedule(expression: String, p: local &ParsedSchedule) Schedule {
     let dow_any = p.dow_star && p.weekdays == ALL_WEEKDAYS && p.last_of == 0 && p.nth == 0
     let plain_dom = dow_any && p.last_days == 0 && p.near_weekdays == 0 && !p.last_weekday
     let needs_weekday = !dow_any || p.near_weekdays != 0 || p.last_weekday
+    let years: ?Array[YearRange] = null
+    if p.has_year_filter {
+        let list = Array[YearRange]{}
+        let i: uint = 0
+        while i < p.inline_year_count {
+            list.append(p.inline_years[i])
+            i++
+        }
+        let extra = p.extra_years
+        if isset(extra) {
+            each extra as yr : list.append(yr)
+        }
+        years = list
+    }
     return Schedule {
         expression: expression
+        zone: p.zone
         seconds: p.seconds
         minutes: p.minutes
         hours: p.hours
@@ -142,6 +170,11 @@ fn build_schedule(expression: String, p: local &ParsedSchedule) Schedule {
         repeats: p.hours == ALL_HOURS
         plain_dom: plain_dom
         needs_weekday: needs_weekday
+        interval_seconds: p.interval_seconds
+        has_year_filter: p.has_year_filter
+        min_year: p.min_year
+        max_year: p.max_year
+        years: years
     }
 }
 
@@ -150,12 +183,25 @@ fn parse_core(raw: local &[u8], out: local mut &ParsedSchedule, format_errors: b
         if !format_errors : throw .syntax("")
         throw .syntax(invalid_bytes(raw, "expression exceeds maximum length of " + MAX_EXPRESSION_LENGTH + " bytes"))
     }
-    let spans = scan_fields(raw)
-    if spans.count > 0 && raw[spans.s0] == '@' {
-        let matched = apply_macro(raw, spans.s0, spans.l0, out)
+    let body_start = parse_tz_prefix(raw, out, format_errors) !>
+    let spans = scan_fields(raw, body_start)
+    if spans.count > 0 && raw[spans.starts[0]] == '@' {
+        if slice_eq_ascii_lower(raw, spans.starts[0], spans.lens[0], "@every") {
+            if spans.count < 2 {
+                if !format_errors : throw .syntax("")
+                throw .syntax(invalid_bytes(raw, "@every requires a duration"))
+            }
+            if spans.count > 2 {
+                if !format_errors : throw .syntax("")
+                throw .syntax(invalid_bytes(raw, "@every takes a single duration"))
+            }
+            out.interval_seconds = parse_every_duration(raw, spans.starts[1], spans.lens[1], format_errors) !>
+            return
+        }
+        let matched = apply_macro(raw, spans.starts[0], spans.lens[0], out)
         if !matched {
             if !format_errors : throw .syntax("")
-            throw .syntax(invalid_bytes(raw, "unknown macro " + slice_to_string(raw, spans.s0, spans.l0)))
+            throw .syntax(invalid_bytes(raw, "unknown macro " + slice_to_string(raw, spans.starts[0], spans.lens[0])))
         }
         if spans.count > 1 {
             if !format_errors : throw .syntax("")
@@ -163,14 +209,14 @@ fn parse_core(raw: local &[u8], out: local mut &ParsedSchedule, format_errors: b
         }
         return
     }
-    if spans.count != 5 && spans.count != 6 {
+    if spans.count < 5 || spans.count > 7 {
         if !format_errors : throw .syntax("")
-        throw .syntax(invalid_bytes(raw, "it has " + spans.count + " fields, where 5 or 6 are expected"))
+        throw .syntax(invalid_bytes(raw, "it has " + spans.count + " fields, where 5, 6 or 7 are expected"))
     }
 
     let at: uint = 0
-    if spans.count == 6 {
-        out.seconds = parse_field(raw, spans.s0, spans.l0, out, KIND_SECOND, format_errors) !>
+    if spans.count >= 6 {
+        out.seconds = parse_field(raw, spans.starts[0], spans.lens[0], out, KIND_SECOND, format_errors) !>
         at = 1
     } else {
         out.seconds = 1
@@ -180,6 +226,9 @@ fn parse_core(raw: local &[u8], out: local mut &ParsedSchedule, format_errors: b
     out.days = parse_field(raw, spans.start_at(at + 2), spans.len_at(at + 2), out, KIND_DOM, format_errors) !>
     out.months = parse_field(raw, spans.start_at(at + 3), spans.len_at(at + 3), out, KIND_MONTH, format_errors) !>
     out.weekdays = parse_field(raw, spans.start_at(at + 4), spans.len_at(at + 4), out, KIND_DOW, format_errors) !>
+    if spans.count == 7 {
+        parse_year_field(raw, spans.starts[6], spans.lens[6], out, format_errors) !>
+    }
 
     if !can_match_parsed(out) {
         if !format_errors : throw .impossible("")
@@ -187,17 +236,118 @@ fn parse_core(raw: local &[u8], out: local mut &ParsedSchedule, format_errors: b
     }
 }
 
-fn scan_fields(raw: local &[u8]) FieldSpans {
+fn parse_tz_prefix(raw: local &[u8], out: local mut &ParsedSchedule, format_errors: bool) uint !Error {
+    let i: uint = 0
+    let len = raw.length
+    while i < len && is_space(raw[i]) : i++
+    let prefix_len: uint = 0
+    if i + 8 <= len && slice_eq_exact(raw, i, "CRON_TZ=") {
+        prefix_len = 8
+    } else if i + 3 <= len && slice_eq_exact(raw, i, "TZ=") {
+        prefix_len = 3
+    } else {
+        return i
+    }
+    let tz_start = i + prefix_len
+    let tz_end = tz_start
+    while tz_end < len && !is_space(raw[tz_end]) : tz_end++
+    let tz_len = tz_end - tz_start
+    if tz_len == 0 {
+        if !format_errors : throw .syntax("")
+        throw .syntax(invalid_bytes(raw, "empty time zone in prefix"))
+    }
+    let tz_name = raw.view(tz_start, tz_len).to_string()
+    let z = time.zone(tz_name) ! {
+        if !format_errors : throw .syntax("")
+        throw .syntax(invalid_bytes(raw, "unknown time zone '" + tz_name + "'"))
+    }
+    out.zone = z
+    return tz_end
+}
+
+fn slice_eq_exact(raw: local &[u8], start: uint, target: String) bool {
+    if start + target.length > raw.length : return false
+    let i: uint = 0
+    while i < target.length {
+        if raw[start + i] != target[i] : return false
+        i++
+    }
+    return true
+}
+
+fn parse_every_duration(raw: local &[u8], start: uint, len: uint, format_errors: bool) int !Error {
+    let i: uint = 0
+    let total: int = 0
+    let parts: uint = 0
+    while i < len {
+        let num_start = i
+        let val: int = 0
+        while i < len && raw[start + i] >= '0' && raw[start + i] <= '9' {
+            let d = (raw[start + i] - '0').to(int)
+            if val > MAX_INTERVAL_SECONDS / 10 {
+                if !format_errors : throw .range("")
+                throw .range(invalid_bytes(raw, "@every duration is too large"))
+            }
+            val = val * 10 + d
+            i++
+        }
+        if i == num_start {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "'" + slice_to_string(raw, start, len) + "' is not a valid @every duration"))
+        }
+        let unit_start = i
+        while i < len && !(raw[start + i] >= '0' && raw[start + i] <= '9') : i++
+        let ulen = i - unit_start
+        if ulen == 0 {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "'" + slice_to_string(raw, start, len) + "' is missing a unit in @every duration"))
+        }
+        let mult: int = 0
+        if ulen == 1 {
+            let u = ascii_lower(raw[start + unit_start])
+            if u == 's' : mult = 1
+            else if u == 'm' : mult = 60
+            else if u == 'h' : mult = 3_600
+            else if u == 'd' : mult = 86_400
+            else if u == 'w' : mult = 604_800
+        } else if ulen == 2 {
+            let u0 = ascii_lower(raw[start + unit_start])
+            let u1 = ascii_lower(raw[start + unit_start + 1])
+            if (u0 == 'm' || u0 == 'u' || u0 == 'n') && u1 == 's' {
+                if !format_errors : throw .range("")
+                throw .range(invalid_bytes(raw, "@every duration must be in whole seconds (minimum 1s)"))
+            }
+        }
+        if mult == 0 {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "unknown duration unit '" + slice_to_string(raw, start + unit_start, ulen) + "' in @every"))
+        }
+        if val > MAX_INTERVAL_SECONDS / mult {
+            if !format_errors : throw .range("")
+            throw .range(invalid_bytes(raw, "@every duration is too large"))
+        }
+        let add = val * mult
+        if total > MAX_INTERVAL_SECONDS - add {
+            if !format_errors : throw .range("")
+            throw .range(invalid_bytes(raw, "@every duration is too large"))
+        }
+        total += add
+        parts++
+    }
+    if parts == 0 || total < 1 {
+        if !format_errors : throw .range("")
+        throw .range(invalid_bytes(raw, "@every duration must be at least 1 second"))
+    }
+    return total
+}
+
+fn scan_fields(raw: local &[u8], from: uint) FieldSpans {
     let spans = FieldSpans {
         count: 0
-        s0: 0, l0: 0
-        s1: 0, l1: 0
-        s2: 0, l2: 0
-        s3: 0, l3: 0
-        s4: 0, l4: 0
-        s5: 0, l5: 0
+        starts: .{ 0... }
+        lens: .{ 0... }
     }
-    let i: uint = 0
+    let i = from
     let len = raw.length
     while i < len {
         if is_space(raw[i]) {
@@ -207,24 +357,9 @@ fn scan_fields(raw: local &[u8]) FieldSpans {
         let start = i
         while i < len && !is_space(raw[i]) : i++
         let flen = i - start
-        if spans.count == 0 {
-            spans.s0 = start
-            spans.l0 = flen
-        } else if spans.count == 1 {
-            spans.s1 = start
-            spans.l1 = flen
-        } else if spans.count == 2 {
-            spans.s2 = start
-            spans.l2 = flen
-        } else if spans.count == 3 {
-            spans.s3 = start
-            spans.l3 = flen
-        } else if spans.count == 4 {
-            spans.s4 = start
-            spans.l4 = flen
-        } else if spans.count == 5 {
-            spans.s5 = start
-            spans.l5 = flen
+        if spans.count < 7 {
+            spans.starts[spans.count] = start
+            spans.lens[spans.count] = flen
         }
         spans.count++
     }
@@ -350,11 +485,12 @@ fn kind_name(kind: uint) String {
     if kind == KIND_HOUR : return "hour"
     if kind == KIND_DOM : return "day of month"
     if kind == KIND_MONTH : return "month"
+    if kind == KIND_YEAR : return "year"
     return "day of week"
 }
 
 fn kind_min(kind: uint) uint {
-    if kind == KIND_DOM || kind == KIND_MONTH : return 1
+    if kind == KIND_DOM || kind == KIND_MONTH || kind == KIND_YEAR : return 1
     return 0
 }
 
@@ -363,7 +499,146 @@ fn kind_max(kind: uint) uint {
     if kind == KIND_DOM : return 31
     if kind == KIND_MONTH : return 12
     if kind == KIND_DOW : return 7
+    if kind == KIND_YEAR : return 9999
     return 59
+}
+
+fn parse_year_field(raw: local &[u8], start: uint, len: uint, out: local mut &ParsedSchedule, format_errors: bool) !Error {
+    if len == 1 && raw[start] == '*' {
+        out.has_year_filter = false
+        return
+    }
+    let pos: uint = 0
+    let min_y: int = 10000
+    let max_y: int = 0
+    let covers_all = false
+    while true {
+        let rel = find_byte_in(raw, start + pos, len - pos, ',')
+        if rel == 0 {
+            if !format_errors : throw .syntax("")
+            throw .syntax(invalid_bytes(raw, "the year field has an empty item"))
+        }
+        let yr = parse_year_item(raw, start + pos, rel, format_errors) !>
+        if yr.start == 1 && yr.end == 9999 && yr.step == 1 : covers_all = true
+        if yr.start < min_y : min_y = yr.start
+        let last_hit = yr.start + ((yr.end - yr.start) / yr.step) * yr.step
+        if last_hit > max_y : max_y = last_hit
+        append_parsed_year(out, yr)
+        if pos + rel == len : break
+        pos = pos + rel + 1
+    }
+    if covers_all || parsed_years_cover_all(out, min_y, max_y) {
+        out.has_year_filter = false
+        out.inline_year_count = 0
+        out.extra_years = null
+        out.min_year = 1
+        out.max_year = 9999
+        return
+    }
+    out.has_year_filter = true
+    out.min_year = min_y
+    out.max_year = max_y
+}
+
+fn append_parsed_year(out: local mut &ParsedSchedule, yr: YearRange) {
+    if out.inline_year_count < INLINE_YEAR_CAP {
+        out.inline_years[out.inline_year_count] = yr
+        out.inline_year_count++
+        return
+    }
+    let extra = out.extra_years
+    if !isset(extra) {
+        extra = Array[YearRange]{}
+        out.extra_years = extra
+    }
+    extra.append(yr)
+}
+
+fn parse_year_item(raw: local &[u8], start: uint, len: uint, format_errors: bool) YearRange !Error {
+    let first = ascii_upper(raw[start])
+    if len == 1 && (first == 'L' || first == 'W' || first == '?') {
+        if !format_errors : throw .syntax("")
+        throw .syntax(invalid_bytes(raw, "'" + slice_upper_string(raw, start, len) + "' is not allowed in the year field"))
+    }
+    let base_len = len
+    let step: uint = 1
+    let has_step = false
+    let slash = find_byte_in(raw, start, len, '/')
+    if slash < len {
+        base_len = slash
+        step = parse_number(raw, start + slash + 1, len - slash - 1, KIND_YEAR, format_errors) !>
+        if step == 0 {
+            if !format_errors : throw .range("")
+            throw .range(invalid_bytes(raw, "the step in " + slice_upper_string(raw, start, len) + " must be at least 1"))
+        }
+        has_step = true
+    }
+    let low: uint = 1
+    let high: uint = 9999
+    if !(base_len == 1 && raw[start] == '*') {
+        let dash = find_byte_in(raw, start, base_len, '-')
+        if dash < base_len {
+            low = parse_value(raw, start, dash, KIND_YEAR, format_errors) !>
+            high = parse_value(raw, start + dash + 1, base_len - dash - 1, KIND_YEAR, format_errors) !>
+            if low > high {
+                if !format_errors : throw .range("")
+                throw .range(invalid_bytes(raw, "year range " + low + "-" + high + " is reversed"))
+            }
+        } else {
+            low = parse_value(raw, start, base_len, KIND_YEAR, format_errors) !>
+            high = has_step ? 9999 : low
+        }
+    }
+    return YearRange { start: low.to(int), end: high.to(int), step: step.to(int) }
+}
+
+fn parsed_matches_year(p: local &ParsedSchedule, year: int) bool {
+    let i: uint = 0
+    while i < p.inline_year_count {
+        let r = p.inline_years[i]
+        if year >= r.start && year <= r.end && (year - r.start) % r.step == 0 : return true
+        i++
+    }
+    let extra = p.extra_years
+    if isset(extra) {
+        each extra as r {
+            if year >= r.start && year <= r.end && (year - r.start) % r.step == 0 : return true
+        }
+    }
+    return false
+}
+
+fn parsed_next_year(p: local &ParsedSchedule, from: int) int {
+    let best: int = 10000
+    let i: uint = 0
+    while i < p.inline_year_count {
+        let r = p.inline_years[i]
+        if from <= r.end {
+            let cand = from <= r.start ? r.start : r.start + ((from - r.start + r.step - 1) / r.step) * r.step
+            if cand <= r.end && cand < best : best = cand
+        }
+        i++
+    }
+    let extra = p.extra_years
+    if isset(extra) {
+        each extra as r {
+            if from <= r.end {
+                let cand = from <= r.start ? r.start : r.start + ((from - r.start + r.step - 1) / r.step) * r.step
+                if cand <= r.end && cand < best : best = cand
+            }
+        }
+    }
+    return best
+}
+
+fn parsed_years_cover_all(p: local &ParsedSchedule, min_y: int, max_y: int) bool {
+    if min_y != 1 || max_y != 9999 : return false
+    let y: int = 1
+    while y <= 9999 {
+        if !parsed_matches_year(p, y) : return false
+        y++
+    }
+    return true
 }
 
 fn parse_field(raw: local &[u8], start: uint, len: uint, out: local mut &ParsedSchedule, kind: uint, format_errors: bool) u64 !Error {
@@ -563,18 +838,42 @@ fn parse_number(raw: local &[u8], start: uint, len: uint, kind: uint, format_err
 
 // Whether some month of some year has a day the parsed schedule matches
 fn can_match_parsed(p: local &ParsedSchedule) bool {
+    let any_possible = false
     let month: uint = 1
     while month <= 12 {
         if (p.months >> month) & 1 == 1 {
             let dim = days_in_month(2001, month)
             let first: uint = 0
             while first < 7 {
-                if days_for_masks(p.days, p.last_days, p.near_weekdays, p.last_weekday, p.weekdays, p.last_of, p.nth, p.dom_star, p.dow_star, dim, first) != 0 : return true
-                if month == 2 && days_for_masks(p.days, p.last_days, p.near_weekdays, p.last_weekday, p.weekdays, p.last_of, p.nth, p.dom_star, p.dow_star, 29, first) != 0 : return true
+                if days_for_masks(p.days, p.last_days, p.near_weekdays, p.last_weekday, p.weekdays, p.last_of, p.nth, p.dom_star, p.dow_star, dim, first) != 0 {
+                    any_possible = true
+                    break
+                }
+                if month == 2 && days_for_masks(p.days, p.last_days, p.near_weekdays, p.last_weekday, p.weekdays, p.last_of, p.nth, p.dom_star, p.dow_star, 29, first) != 0 {
+                    any_possible = true
+                    break
+                }
                 first++
             }
+            if any_possible : break
         }
         month++
+    }
+    if !any_possible : return false
+    if !p.has_year_filter : return true
+    // Verify at least one selected year produces a matching day
+    let y = parsed_next_year(p, p.min_year)
+    while y <= p.max_year {
+        let m: uint = 1
+        while m <= 12 {
+            if (p.months >> m) & 1 == 1 {
+                let dim = days_in_month(y, m)
+                let first = weekday_of(days_from_civil(y, m, 1))
+                if days_for_masks(p.days, p.last_days, p.near_weekdays, p.last_weekday, p.weekdays, p.last_of, p.nth, p.dom_star, p.dow_star, dim, first) != 0 : return true
+            }
+            m++
+        }
+        y = parsed_next_year(p, y + 1)
     }
     return false
 }

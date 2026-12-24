@@ -1,8 +1,99 @@
+use valk.random
 use valk.sync
 use valk.time
 
 // The longest wait between two looks at the clock, so a changed system clock is noticed
 value MAX_WAIT_MS (60_000)
+
+/// Controls what happens when a job becomes due while a previous run is still active.
++ enum OverlapPolicy {
+    /// Skip the new run and increment `Job.skipped` (default).
+    skip
+    /// Run concurrently alongside any in-progress runs.
+    allow
+    /// Keep at most one pending run to execute immediately after the current run finishes;
+    /// further overlapping triggers are skipped and counted in `Job.skipped`.
+    queue_one
+}
+
+/// Controls what happens when a job's scheduled run time was missed by more than `Job.misfire_grace`.
++ enum MisfirePolicy {
+    /// Fire once immediately and skip any additional missed occurrences (default).
+    fire_once
+    /// Skip all missed occurrences and wait for the next future occurrence.
+    skip
+    /// Execute missed occurrences in chronological order (bounded by `Job.misfire_limit`, if set).
+    catch_up
+}
+
+/// A time source for `Scheduler`, enabling deterministic testing with a fake clock.
++ interface Clock {
+    /// Returns the current time in Unix microseconds.
+    + fn now_us() int;
+}
+
+/// A manually controlled `Clock` for deterministic scheduler testing.
++ class FakeClock is Clock {
+    current_us: int (0)
+
+    /// Creates a fake clock initialized to `at`.
+    + static fn new(at: time.DateTime) FakeClock {
+        return FakeClock { current_us: at.unix_us() }
+    }
+
+    /// Creates a fake clock initialized to `seconds` since Unix epoch.
+    + static fn from_unix_seconds(seconds: int) FakeClock {
+        return FakeClock { current_us: seconds * 1_000_000 }
+    }
+
+    /// Returns the fake clock's current time in Unix microseconds.
+    + fn now_us() int {
+        return this.current_us
+    }
+
+    /// Sets the clock to `at`.
+    + fn set(at: time.DateTime) {
+        this.current_us = at.unix_us()
+    }
+
+    /// Sets the clock to `seconds` since Unix epoch.
+    + fn set_unix_seconds(seconds: int) {
+        this.current_us = seconds * 1_000_000
+    }
+
+    /// Advances (or rewinds, if negative) the clock by `duration`.
+    + fn advance(duration: time.Duration) {
+        this.current_us += duration.microseconds
+    }
+
+    /// Advances (or rewinds, if negative) the clock by `seconds`.
+    + fn advance_seconds(seconds: int) {
+        this.current_us += seconds * 1_000_000
+    }
+}
+
+/// An immutable snapshot of a job's configuration, schedule, and runtime counters.
++ struct JobInfo {
+    + name: String
+    + expression: String
+    + zone: time.Zone
+    + tags: Array[String]
+    + paused: bool
+    + running: bool
+    + removed: bool
+    + runs: uint
+    + skipped: uint
+    + misfired: uint
+    + errors: uint
+    + max_runs: uint
+    + overlap_policy: OverlapPolicy
+    + misfire_policy: MisfirePolicy
+    + jitter: time.Duration
+    + next_run: ?time.DateTime
+    + last_run: ?time.DateTime
+    + last_error: ?String
+    + last_duration: ?time.Duration
+}
 
 /// Runs jobs on cron schedules, each run in a coroutine on the thread that calls `run`.
 ///
@@ -13,31 +104,52 @@ value MAX_WAIT_MS (60_000)
 /// scheduler.run(stop) ! panic("init")
 /// ```
 ///
-/// Times follow each job's zone, defaulting to the scheduler's zone (the local one unless
-/// another is given). Each run is due at a time the schedule gives, not a fixed interval after
-/// the previous run, so the runs do not drift. A job whose previous run is still busy when it
-/// is due again skips that run, unless its `overlap` is set. Use a scheduler from one thread; a
-/// job that does heavy work can start a thread of its own.
+/// Times follow each job's zone, defaulting to the schedule's `CRON_TZ=`/`TZ=` zone or the
+/// scheduler's zone (the local one unless another is given). Each run is due at a time the
+/// schedule gives, not a fixed interval after the previous run, so the runs do not drift.
+/// Use a scheduler from one thread; a job that does heavy work can start a thread of its own.
 + class Scheduler {
     /// The default zone the schedules are read in.
     ~ zone: time.Zone
+    /// Optional hook called when a fallible job returns an error.
+    + on_error: ?fn(Job, String)() (null)
+    /// Optional hook called right before each job execution starts.
+    + on_before_run: ?fn(Job)() (null)
+    /// Optional hook called right after each job execution finishes, with its duration.
+    + on_after_run: ?fn(Job, time.Duration)() (null)
+    clock: ?Clock (null)
+    rng: ?random.Rng (null)
     job_list: Array[Job] (.{})
     named: HashMap[String, Job] (HashMap[String, Job].new())
     job_count: uint (0)
     wake: ?atomic sync.Channel[bool] (null)
     busy: uint (0)
+    stopping: bool (false)
+    prev_now_us: ?int (null)
 
-    /// Returns a scheduler that reads its schedules in `zone`, by default `time.local_zone()`.
-    + static fn new(zone: ?time.Zone (null)) Scheduler {
-        return Scheduler { zone: zone ?? time.local_zone() }
+    /// Returns a scheduler that reads its schedules in `zone` (by default `time.local_zone()`)
+    /// and reads time from `clock` (by default the system clock).
+    + static fn new(zone: ?time.Zone (null), clock: ?Clock (null)) Scheduler {
+        return Scheduler { zone: zone ?? time.local_zone(), clock: clock }
+    }
+
+    /// Seeds the scheduler's pseudo-random generator used for job jitter, making jitter
+    /// deterministic for testing.
+    + fn set_seed(seed: u64) {
+        let r = this.rng
+        if isset(r) {
+            r.reseed(seed)
+        } else {
+            this.rng = random.Rng.new(seed)
+        }
     }
 
     /// Adds a job that calls `callback` at the times of `expression` (see `cron.parse`).
     ///
     /// Jobs can be added before and while the scheduler runs. A `name` lets `remove`, `pause`,
-    /// `resume` and `get` find the job in O(1); throws `exists` when another job has it, and
-    /// the errors of `parse`. Pass `zone` to override the scheduler's default time zone for this
-    /// job.
+    /// `resume`, `trigger`, `job_info`, and `get` find the job in O(1); throws `exists` when
+    /// another job has it, and the errors of `parse`. Pass `zone` to override the schedule's and
+    /// scheduler's default time zone for this job.
     + fn add(expression: String, callback: fn()(), name: String (""), zone: ?time.Zone (null)) Job !Error {
         let schedule = parse(expression) !>
         return this.add_schedule(schedule, callback, name, zone) !>
@@ -46,14 +158,81 @@ value MAX_WAIT_MS (60_000)
     /// Adds a job using an already-parsed `Schedule` without re-parsing an expression.
     ///
     /// Throws `exists` when `name` is non-empty and another active job already has that name.
-    /// Pass `zone` to override the scheduler's default time zone for this job.
+    /// Pass `zone` to override the schedule's and scheduler's default time zone for this job.
     + fn add_schedule(schedule: Schedule, callback: fn()(), name: String (""), zone: ?time.Zone (null)) Job !Error {
+        return this.add_internal(schedule, callback, null, name, zone, null, false, 0) !>
+    }
+
+    /// Adds a fallible job that may throw a `JobError`; errors increment `Job.errors`, update
+    /// `Job.last_error`, and invoke `Job.on_error` / `Scheduler.on_error`.
+    + fn add_fallible(expression: String, callback: fn()(!JobError), name: String (""), zone: ?time.Zone (null)) Job !Error {
+        let schedule = parse(expression) !>
+        return this.add_schedule_fallible(schedule, callback, name, zone) !>
+    }
+
+    /// Adds a fallible job using an already-parsed `Schedule`.
+    + fn add_schedule_fallible(schedule: Schedule, callback: fn()(!JobError), name: String (""), zone: ?time.Zone (null)) Job !Error {
+        return this.add_internal(schedule, null, callback, name, zone, null, false, 0) !>
+    }
+
+    /// Adds a fixed-interval job that runs every `interval` (minimum 1 second, whole seconds).
+    + fn add_interval(interval: time.Duration, callback: fn()(), name: String (""), zone: ?time.Zone (null)) Job !Error {
+        if interval.microseconds < 1_000_000 || interval.microseconds % 1_000_000 != 0 {
+            throw .range("Interval must be a positive whole number of seconds")
+        }
+        let secs = interval.seconds()
+        if secs > MAX_INTERVAL_SECONDS {
+            throw .range("Interval exceeds maximum supported duration")
+        }
+        let buf = ByteBuffer.new(24)
+        buf.write_string("@every ")
+        let fw = new_format_writer(buf)
+        write_compact_duration(&fw, secs.to(uint)) _
+        let expr = buf.into_string()
+        let parsed = empty_parsed()
+        parsed.interval_seconds = secs
+        let schedule = build_schedule(expr, &parsed)
+        return this.add_internal(schedule, callback, null, name, zone, null, false, 0) !>
+    }
+
+    /// Adds a one-shot job that executes once at `at` (to the second, in `at`'s zone).
+    + fn add_once(at: time.DateTime, callback: fn()(), name: String ("")) Job !Error {
+        let expr = "" + at.second() + " " + at.minute() + " " + at.hour() + " " + at.day() + " " + at.month() + " * " + at.year()
+        let schedule = parse(expr) !>
+        let due_s = floor_div(at.unix_us(), 1_000_000)
+        return this.add_internal(schedule, callback, null, name, at.zone(), due_s, true, 1) !>
+    }
+
+    fn add_internal(
+        schedule: Schedule,
+        callback: ?fn()(),
+        fallible: ?fn()(!JobError),
+        name: String,
+        zone: ?time.Zone,
+        explicit_due: ?int,
+        one_shot: bool,
+        max_runs: uint
+    ) Job !Error {
         if name.length > 0 && this.named.has(name) {
             throw .exists("A job named \"" + name + "\" already exists")
         }
-        let job_zone = zone ?? this.zone
-        let job = Job { name: name, schedule: schedule, zone: job_zone, callback: callback, scheduler: this }
-        job.due = schedule.next_instant(now_seconds() + 1, job_zone)
+        let job_zone = zone ?? schedule.zone ?? this.zone
+        let job = Job {
+            name: name
+            schedule: schedule
+            zone: job_zone
+            max_runs: max_runs
+            callback: callback
+            fallible_callback: fallible
+            scheduler: this
+            one_shot: one_shot
+        }
+        if isset(explicit_due) {
+            job.due = explicit_due
+        } else {
+            job.due = schedule.next_instant(this.now_seconds() + 1, job_zone)
+        }
+        this.resample_jitter(job)
         this.job_list.append(job)
         this.job_count++
         if name.length > 0 : this.named.set(name, job)
@@ -78,9 +257,39 @@ value MAX_WAIT_MS (60_000)
         return list
     }
 
+    /// Returns all active (non-removed) jobs carrying `tag`.
+    + fn jobs_by_tag(tag: local &[u8]) Array[Job] {
+        let list = Array[Job]{}
+        each this.job_list as job {
+            if !job.removed && job.has_tag(tag) : list.append(job)
+        }
+        return list
+    }
+
+    /// Returns immutable `JobInfo` snapshots for all active (non-removed) jobs.
+    + fn list_jobs() Array[JobInfo] {
+        let list = Array[JobInfo]{}
+        each this.job_list as job {
+            if !job.removed : list.append(job.info())
+        }
+        return list
+    }
+
+    /// Returns an immutable `JobInfo` snapshot for the job called `name`, or `null`.
+    + fn job_info(name: String) ?JobInfo {
+        let job = this.get(name)
+        if !isset(job) : return null
+        return job.info()
+    }
+
     /// Returns the number of active (non-removed) jobs in this scheduler.
     + fn count() uint {
         return this.job_count
+    }
+
+    /// Returns the number of job runs currently executing.
+    + fn active_runs() uint {
+        return this.busy
     }
 
     /// Returns whether `run` is currently active on this scheduler.
@@ -132,6 +341,45 @@ value MAX_WAIT_MS (60_000)
         return true
     }
 
+    /// Triggers an immediate manual run of the job called `name`, respecting its overlap policy.
+    /// Returns `true` if a run started immediately.
+    + fn trigger(name: String) bool {
+        let job = this.get(name)
+        if !isset(job) : return false
+        return job.trigger()
+    }
+
+    /// Pauses all active jobs carrying `tag` and returns how many jobs were paused.
+    + fn pause_by_tag(tag: local &[u8]) uint {
+        let n: uint = 0
+        each this.job_list as job {
+            if !job.removed && !job.paused && job.has_tag(tag) {
+                job.pause()
+                n++
+            }
+        }
+        return n
+    }
+
+    /// Resumes all paused active jobs carrying `tag` and returns how many jobs were resumed.
+    + fn resume_by_tag(tag: local &[u8]) uint {
+        let n: uint = 0
+        each this.job_list as job {
+            if !job.removed && job.paused && job.has_tag(tag) {
+                job.resume()
+                n++
+            }
+        }
+        return n
+    }
+
+    /// Removes all active jobs carrying `tag` and returns how many jobs were removed.
+    + fn remove_by_tag(tag: local &[u8]) uint {
+        let to_remove = this.jobs_by_tag(tag)
+        each to_remove as job : job.remove()
+        return to_remove.length
+    }
+
     /// Pauses all active jobs. Runs in progress finish.
     + fn pause_all() {
         each this.job_list as job {
@@ -151,6 +399,7 @@ value MAX_WAIT_MS (60_000)
         each this.job_list as job {
             job.removed = true
             job.paused = false
+            job.queued = false
             job.due = null
         }
         this.named.clear()
@@ -162,39 +411,109 @@ value MAX_WAIT_MS (60_000)
         }
     }
 
-    /// Runs the jobs until `stop` is cancelled, then waits for the runs in progress to finish.
+    /// Evaluates all active, unpaused jobs against the scheduler's current clock and fires any
+    /// that are due, returning the number of runs started.
+    ///
+    /// When `wait` is `true` (default), runs due jobs to completion before returning (useful for
+    /// deterministic testing with `FakeClock`). When `wait` is `false`, spawns coroutines for due
+    /// jobs and returns immediately without waiting for them to finish.
+    + fn run_once(wait: bool (true)) uint {
+        if wait {
+            let task = co this.run_once_inner()
+            return await task
+        }
+        return this.step_due(this.now_us(), false)
+    }
+
+    fn run_once_inner() uint {
+        let now = this.now_us()
+        return this.step_due(now, true)
+    }
+
+    fn step_due(now: int, wait_jobs: bool) uint {
+        let prev = this.prev_now_us
+        if isset(prev) && now < prev {
+            this.recompute_after_clock_jump(now)
+        }
+        this.prev_now_us = now
+
+        let total_started: uint = 0
+        let i: uint = 0
+        while i < this.job_list.length {
+            let job = this.job_list[i]
+            if job.removed {
+                this.job_list.remove(i)
+                job.due = null
+                continue
+            }
+            if job.paused {
+                i++
+                continue
+            }
+            let catchup_runs: uint = 0
+            while !job.removed && !job.paused {
+                let due = job.due
+                if !isset(due) : break
+                this.sync_jitter(job)
+                if due * 1_000_000 + job.jitter_us > now : break
+                let fired = this.fire(job, due, now, catchup_runs, wait_jobs)
+                if fired : total_started++
+                if job.misfire_policy != .catch_up : break
+                catchup_runs++
+                if job.misfire_limit > 0 && catchup_runs >= job.misfire_limit {
+                    let now_s = floor_div(now, 1_000_000)
+                    job.due = job.one_shot ? null : job.schedule.next_instant(now_s + 1, job.zone)
+                    this.resample_jitter(job)
+                    break
+                }
+                // Stop looping if not awaiting and the job is busy with non-allow overlap
+                if !wait_jobs && job.active > 0 && job.effective_overlap_policy() != .allow : break
+            }
+            if job.removed {
+                this.job_list.remove(i)
+                job.due = null
+                continue
+            }
+            i++
+        }
+        return total_started
+    }
+
+    /// Runs the jobs until `stop` is cancelled, then waits for the runs in progress to finish
+    /// (up to `drain_timeout`; `0` waits indefinitely).
     ///
     /// Called from a coroutine it only suspends that coroutine; called outside one it runs the
-    /// thread's coroutines until it returns. A job whose time is missed, because the thread
-    /// was busy or asleep, runs once as soon as it can. Throws `init` when the scheduler's
-    /// wake-up channel cannot be made.
-    + fn run(stop: atomic sync.CancelToken) !sync.SyncError {
-        let task = co this.loop(stop)
+    /// thread's coroutines until it returns. Throws `init` when the scheduler's wake-up channel
+    /// cannot be made.
+    + fn run(stop: atomic sync.CancelToken, drain_timeout: time.Duration (time.Duration.of_seconds(0))) !sync.SyncError {
+        let task = co this.loop(stop, drain_timeout)
         await task !>
     }
 
-    fn loop(stop: atomic sync.CancelToken) !sync.SyncError {
+    fn loop(stop: atomic sync.CancelToken, drain_timeout: time.Duration) !sync.SyncError {
         if isset(this.wake) : panic("This scheduler is already running")
         let wake: atomic sync.Channel[bool] = sync.Channel[bool].new(1) !>
         this.wake = wake
-        // Runs count from now, not from when the jobs were added
-        let start = now_seconds() + 1
+        this.stopping = false
+        // Runs count from now, not from when the jobs were added (except one-shot jobs)
+        let start = this.now_seconds() + 1
         each this.job_list as job {
-            if !job.removed && !job.paused : job.due = job.schedule.next_instant(start, job.zone)
-        }
-        let prev_now = time.unix_us().to(int)
-        while !stop.is_cancelled() {
-            let now = time.unix_us().to(int)
-            if now < prev_now {
-                // System clock jumped backwards: recompute due times for active jobs from `now`
-                let recompute_from = floor_div(now, 1_000_000) + 1
-                each this.job_list as job {
-                    if !job.removed && !job.paused {
-                        job.due = job.schedule.next_instant(recompute_from, job.zone)
-                    }
+            if !job.removed && !job.paused {
+                if !job.one_shot && (job.max_runs == 0 || job.started < job.max_runs) {
+                    job.due = job.schedule.next_instant(start, job.zone)
                 }
+                this.resample_jitter(job)
+            }
+        }
+        let prev_now = this.now_us()
+        this.prev_now_us = prev_now
+        while !stop.is_cancelled() {
+            let now = this.now_us()
+            if now < prev_now {
+                this.recompute_after_clock_jump(now)
             }
             prev_now = now
+            this.prev_now_us = now
             let soonest: int = now + MAX_WAIT_MS * 1000
             let i: uint = 0
             while i < this.job_list.length {
@@ -213,9 +532,26 @@ value MAX_WAIT_MS (60_000)
                     i++
                     continue
                 }
-                let at = due
-                if at * 1_000_000 <= now {
-                    this.fire(job, at, now)
+                this.sync_jitter(job)
+                let target_us = due * 1_000_000 + job.jitter_us
+                if target_us <= now {
+                    let catchup_runs: uint = 0
+                    while !job.removed && !job.paused && !stop.is_cancelled() {
+                        let cur_due = job.due
+                        if !isset(cur_due) : break
+                        let cur_target = cur_due * 1_000_000 + job.jitter_us
+                        if cur_target > now : break
+                        this.fire(job, cur_due, now, catchup_runs, false)
+                        if job.misfire_policy != .catch_up : break
+                        catchup_runs++
+                        if job.misfire_limit > 0 && catchup_runs >= job.misfire_limit {
+                            let now_s = floor_div(now, 1_000_000)
+                            job.due = job.one_shot ? null : job.schedule.next_instant(now_s + 1, job.zone)
+                            this.resample_jitter(job)
+                            break
+                        }
+                        if job.active > 0 && job.effective_overlap_policy() != .allow : break
+                    }
                     if job.removed {
                         this.job_list.remove(i)
                         job.due = null
@@ -226,9 +562,9 @@ value MAX_WAIT_MS (60_000)
                         i++
                         continue
                     }
-                    at = next_due
+                    target_us = next_due * 1_000_000 + job.jitter_us
                 }
-                if at * 1_000_000 < soonest : soonest = at * 1_000_000
+                if target_us < soonest : soonest = target_us
                 i++
             }
             let wait_ms = (soonest - now + 999) / 1000
@@ -237,34 +573,200 @@ value MAX_WAIT_MS (60_000)
                 if E is .cancelled : break
             }
         }
-        while this.busy > 0 : wake.recv() _
+        this.stopping = true
+        if this.busy > 0 {
+            let limit_us = drain_timeout.microseconds
+            if limit_us <= 0 {
+                while this.busy > 0 : wake.recv() _
+            } else {
+                let limit_ms = ((limit_us + 999) / 1000).to(uint)
+                let deadline = time.mono_ms() + limit_ms
+                while this.busy > 0 {
+                    let now_ms = time.mono_ms()
+                    if now_ms >= deadline : break
+                    wake.recv(deadline - now_ms) _
+                }
+            }
+        }
         this.compact_removed()
         this.wake = null
+        this.stopping = false
     }
 
-    fn fire(job: Job, at: int, now: int) {
+    fn recompute_after_clock_jump(now: int) {
+        let recompute_from = floor_div(now, 1_000_000) + 1
+        each this.job_list as job {
+            if !job.removed && !job.paused && !job.one_shot && (job.max_runs == 0 || job.started < job.max_runs) {
+                job.due = job.schedule.next_instant(recompute_from, job.zone)
+                this.resample_jitter(job)
+            }
+        }
+    }
+
+    fn fire(job: Job, at: int, now: int, catchup_runs: uint, wait_job: bool) bool {
         let now_s = floor_div(now, 1_000_000)
-        let next = job.schedule.next_instant(at + 1, job.zone)
-        // Behind by more than one run: the missed ones are dropped
-        if isset(next) && next <= now_s : next = job.schedule.next_instant(now_s + 1, job.zone)
+        let target_us = at * 1_000_000 + job.jitter_us
+        let late_us = now - target_us
+        let grace_us = job.misfire_grace.microseconds > 0 ? job.misfire_grace.microseconds : 0
+        let is_misfire = late_us > grace_us
+
+        if is_misfire && job.misfire_policy == .skip {
+            let min_ok_s = floor_div(now - grace_us + 999_999, 1_000_000)
+            if min_ok_s <= at : min_ok_s = at + 1
+            job.misfired += count_missed_runs(job, at, min_ok_s - 1)
+            let next = job.one_shot ? null : job.schedule.next_instant(min_ok_s, job.zone)
+            job.due = next
+            this.resample_jitter(job)
+            // If an occurrence is right on time within grace at `next`, fire it now
+            if isset(next) && next * 1_000_000 + job.jitter_us <= now {
+                let after_next = job.one_shot ? null : job.schedule.next_instant(next + 1, job.zone)
+                job.due = after_next
+                this.resample_jitter(job)
+                return this.dispatch(job, wait_job)
+            }
+            return false
+        }
+
+        if job.misfire_policy == .catch_up {
+            if is_misfire || catchup_runs > 0 : job.misfired++
+            let next = job.one_shot ? null : job.schedule.next_instant(at + 1, job.zone)
+            job.due = next
+            this.resample_jitter(job)
+            return this.dispatch(job, wait_job)
+        }
+
+        // Default: `MisfirePolicy.fire_once`
+        let next = job.one_shot ? null : job.schedule.next_instant(at + 1, job.zone)
+        if is_misfire {
+            if isset(next) && next <= now_s {
+                job.misfired += count_missed_runs(job, at, now_s)
+                next = job.schedule.next_instant(now_s + 1, job.zone)
+            } else {
+                job.misfired++
+            }
+        } else if isset(next) && next <= now_s {
+            job.misfired += count_missed_runs(job, next, now_s)
+            next = job.schedule.next_instant(now_s + 1, job.zone)
+        }
         job.due = next
-        if job.active > 0 && !job.overlap {
-            job.skipped++
-            return
+        this.resample_jitter(job)
+        return this.dispatch(job, wait_job)
+    }
+
+    fn dispatch(job: Job, wait_job: bool) bool {
+        if job.removed : return false
+        if job.max_runs > 0 && job.started >= job.max_runs {
+            job.due = null
+            job.queued = false
+            return false
+        }
+        if job.active > 0 {
+            let policy = job.effective_overlap_policy()
+            if policy == .skip {
+                job.skipped++
+                return false
+            }
+            if policy == .queue_one {
+                if job.queued {
+                    job.skipped++
+                } else {
+                    job.queued = true
+                }
+                return false
+            }
         }
         job.active++
+        job.started++
+        if job.max_runs > 0 && job.started >= job.max_runs : job.due = null
         this.busy++
-        co this.execute(job)
+        if wait_job {
+            let task = co this.execute(job)
+            await task
+        } else {
+            co this.execute(job)
+        }
+        return true
     }
 
     fn execute(job: Job) {
-        job.runs++
-        job.last_run_unix = now_seconds()
-        let callback = job.callback
-        callback()
+        while true {
+            job.runs++
+            job.last_run_unix = this.now_seconds()
+            let before = this.on_before_run
+            if isset(before) : before(job)
+            let started_us = time.mono_us()
+            let err_msg: ?String = null
+            let fallible = job.fallible_callback
+            if isset(fallible) {
+                fallible() ! { err_msg = E.message }
+            } else {
+                let cb = job.callback
+                if isset(cb) : cb()
+            }
+            let elapsed = time.Duration.of_us((time.mono_us() - started_us).to(int))
+            job.last_duration = elapsed
+            if isset(err_msg) {
+                job.errors++
+                job.last_error = err_msg
+                let job_hook = job.on_error
+                if isset(job_hook) : job_hook(job, err_msg)
+                let sched_hook = this.on_error
+                if isset(sched_hook) : sched_hook(job, err_msg)
+            } else {
+                job.last_error = null
+            }
+            let after = this.on_after_run
+            if isset(after) : after(job, elapsed)
+
+            if job.queued && !job.removed && !job.paused && !this.stopping
+                && (job.max_runs == 0 || job.started < job.max_runs) {
+                job.queued = false
+                job.started++
+                if job.max_runs > 0 && job.started >= job.max_runs : job.due = null
+                continue
+            }
+            job.queued = false
+            break
+        }
         job.active--
         this.busy--
         this.poke()
+    }
+
+    fn sync_jitter(job: Job) $inline {
+        let want = job.jitter.microseconds
+        if want != job.jitter_sampled_for_us {
+            this.resample_jitter(job)
+            job.jitter_sampled_for_us = want
+        }
+    }
+
+    fn resample_jitter(job: Job) $inline {
+        job.jitter_us = this.sample_jitter(job.jitter)
+        job.jitter_sampled_for_us = job.jitter.microseconds
+    }
+
+    fn sample_jitter(jitter: time.Duration) int {
+        let max_us = jitter.microseconds
+        if max_us <= 0 : return 0
+        let r = this.rng
+        if !isset(r) {
+            r = random.Rng.from_entropy()
+            this.rng = r
+        }
+        let span = max_us.to(uint)
+        if span == uint.$max : return r.below(span).to(int)
+        return r.below(span + 1).to(int)
+    }
+
+    fn now_us() int {
+        let c = this.clock
+        if isset(c) : return c.now_us()
+        return time.unix_us().to(int)
+    }
+
+    fn now_seconds() int {
+        return floor_div(this.now_us(), 1_000_000)
     }
 
     fn on_remove(job: Job) {
@@ -294,7 +796,19 @@ value MAX_WAIT_MS (60_000)
     }
 }
 
-/// A job of a `Scheduler`, from `Scheduler.add` or `Scheduler.add_schedule`.
+fn count_missed_runs(job: Job, from_s: int, to_s: int) uint {
+    if from_s > to_s : return 1
+    if job.one_shot : return 1
+    // Avoid expensive DST iteration on huge clock jumps; fixed/interval paths are O(months)/O(1)
+    if job.schedule.interval_seconds > 0 || isset(fixed_offset_of(job.zone)) || to_s - from_s <= 86_400 * 7 {
+        let c = job.schedule.count_between_unix(from_s, to_s, job.zone)
+        return c > 0 ? c : 1
+    }
+    return 1
+}
+
+/// A job of a `Scheduler`, from `Scheduler.add`, `Scheduler.add_schedule`, `Scheduler.add_fallible`,
+/// `Scheduler.add_interval`, or `Scheduler.add_once`.
 + class Job {
     /// The name given to `add`, or an empty string.
     ~ name: String
@@ -303,28 +817,66 @@ value MAX_WAIT_MS (60_000)
     /// The time zone this job's schedule is evaluated in.
     ~ zone: time.Zone
     /// Whether a run may start while the previous one is still busy. Off by default: such a
-    /// run is skipped and counted in `skipped`.
+    /// run is skipped and counted in `skipped`. Prefer `overlap_policy` for `queue_one`.
     + overlap: bool (false)
+    /// Policy when a run becomes due while a previous run is still active (`skip`, `allow`, or `queue_one`).
+    + overlap_policy: OverlapPolicy (.skip)
+    /// Policy when a run is missed by more than `misfire_grace` (`fire_once`, `skip`, or `catch_up`).
+    + misfire_policy: MisfirePolicy (.fire_once)
+    /// Grace window before a late run counts as a misfire (default 1 second).
+    + misfire_grace: time.Duration (time.Duration.of_seconds(1))
+    /// Maximum number of missed runs executed per catch-up burst (`0` means unlimited).
+    + misfire_limit: uint (0)
+    /// Random delay up to this duration added to each firing without drifting the schedule.
+    + jitter: time.Duration (time.Duration.of_seconds(0))
+    /// Maximum number of runs before the job stops firing (`0` means unlimited).
+    + max_runs: uint (0)
+    /// Optional per-job hook called when a fallible job returns an error.
+    + on_error: ?fn(Job, String)() (null)
     /// How many runs have started.
     ~ runs: uint (0)
     /// How many runs were skipped because the previous one was still busy.
     ~ skipped: uint (0)
+    /// How many scheduled occurrences were counted as misfired.
+    ~ misfired: uint (0)
+    /// How many fallible runs returned an error.
+    ~ errors: uint (0)
+    /// The error message from the most recent run, or `null` if it succeeded or has not run.
+    ~ last_error: ?String (null)
+    /// The duration of the most recent completed run, or `null` if none has finished yet.
+    ~ last_duration: ?time.Duration (null)
     /// Whether the job is paused. Paused jobs do not start new runs until resumed.
     ~ paused: bool (false)
-    callback: fn()()
+    /// Tags attached to this job.
+    ~ tags: Array[String] (.{})
+    callback: ?fn()()
+    fallible_callback: ?fn()(!JobError)
     scheduler: Scheduler
     // The next run in Unix seconds, null when there is none
     due: ?int (null)
+    // Random jitter offset (microseconds) sampled for the current `due`
+    jitter_us: int (0)
+    jitter_sampled_for_us: int (0)
     // The start time of the most recent run in Unix seconds, null if never run
     last_run_unix: ?int (null)
     active: uint (0)
+    started: uint (0)
+    queued: bool (false)
+    one_shot: bool (false)
     removed: bool (false)
 
+    fn effective_overlap_policy() OverlapPolicy $inline {
+        if this.overlap_policy != .skip : return this.overlap_policy
+        if this.overlap : return .allow
+        return .skip
+    }
+
     /// Returns when the job runs next, in the job's zone; `null` once it was removed,
-    /// while paused, or when its schedule has no more times.
+    /// while paused, after reaching `max_runs`, or when its schedule has no more times.
     + fn next_run() ?time.DateTime {
         let due = this.due
         if this.removed || this.paused || !isset(due) : return null
+        if this.max_runs > 0 && this.started >= this.max_runs : return null
         return to_datetime(due, this.zone)
     }
 
@@ -351,11 +903,80 @@ value MAX_WAIT_MS (60_000)
         return this.removed
     }
 
+    /// Returns whether the job has no future runs (removed, reached `max_runs`, or schedule exhausted).
+    + fn is_done() bool {
+        if this.removed : return true
+        if this.max_runs > 0 && this.started >= this.max_runs : return true
+        return !this.paused && !isset(this.due)
+    }
+
+    /// Attaches `tag` to this job (ignored if empty or already present).
+    + fn add_tag(tag: String) {
+        if tag.length == 0 || this.has_tag(tag.view()) : return
+        this.tags.append(tag)
+    }
+
+    /// Removes `tag` from this job; returns `true` if it was present.
+    + fn remove_tag(tag: local &[u8]) bool {
+        let i: uint = 0
+        while i < this.tags.length {
+            if bytes_eq(this.tags[i].view(), tag) {
+                this.tags.remove(i)
+                return true
+            }
+            i++
+        }
+        return false
+    }
+
+    /// Returns whether this job carries `tag`.
+    + fn has_tag(tag: local &[u8]) bool {
+        each this.tags as t {
+            if bytes_eq(t.view(), tag) : return true
+        }
+        return false
+    }
+
+    /// Updates the job's jitter duration, resamples jitter for the pending due time, and wakes the scheduler.
+    + fn set_jitter(jitter: time.Duration) {
+        this.jitter = jitter
+        this.scheduler.resample_jitter(this)
+        this.scheduler.poke()
+    }
+
+    /// Returns an immutable `JobInfo` snapshot of this job's current state.
+    + fn info() JobInfo {
+        let tag_copy = Array[String]{}
+        each this.tags as t : tag_copy.append(t)
+        return JobInfo {
+            name: this.name
+            expression: this.schedule.expression
+            zone: this.zone
+            tags: tag_copy
+            paused: this.paused
+            running: this.active > 0
+            removed: this.removed
+            runs: this.runs
+            skipped: this.skipped
+            misfired: this.misfired
+            errors: this.errors
+            max_runs: this.max_runs
+            overlap_policy: this.effective_overlap_policy()
+            misfire_policy: this.misfire_policy
+            jitter: this.jitter
+            next_run: this.next_run()
+            last_run: this.last_run()
+            last_error: this.last_error
+            last_duration: this.last_duration
+        }
+    }
+
     /// Pauses the job so no new runs start until `resume` is called. A run in progress finishes.
     + fn pause() {
         if this.paused || this.removed : return
         this.paused = true
-        this.due = null
+        this.queued = false
+        if !this.one_shot : this.due = null
         this.scheduler.poke()
     }
 
@@ -363,25 +984,23 @@ value MAX_WAIT_MS (60_000)
     + fn resume() {
         if !this.paused || this.removed : return
         this.paused = false
-        this.due = this.schedule.next_instant(now_seconds() + 1, this.zone)
+        if this.max_runs > 0 && this.started >= this.max_runs {
+            this.due = null
+        } else if !this.one_shot {
+            this.due = this.schedule.next_instant(this.scheduler.now_seconds() + 1, this.zone)
+        }
+        this.scheduler.resample_jitter(this)
         this.scheduler.poke()
     }
 
-    /// Triggers an immediate manual run of the job in a coroutine, respecting `overlap`.
+    /// Triggers an immediate manual run of the job in a coroutine, respecting its overlap policy
+    /// and `max_runs`.
     ///
-    /// Returns `true` if a run started, or `false` if the job was removed or skipped because a
-    /// previous run is still active with `overlap == false`. Does not alter the job's next
-    /// scheduled run or paused state.
+    /// Returns `true` if a run started immediately, or `false` if the job was removed, exhausted
+    /// `max_runs`, queued (under `OverlapPolicy.queue_one`), or skipped because a previous run is
+    /// still active. Does not alter the job's next scheduled run or paused state.
     + fn trigger() bool {
-        if this.removed : return false
-        if this.active > 0 && !this.overlap {
-            this.skipped++
-            return false
-        }
-        this.active++
-        this.scheduler.busy++
-        co this.scheduler.execute(this)
-        return true
+        return this.scheduler.dispatch(this, false)
     }
 
     /// Replaces the job's schedule with a newly parsed `expression` and recomputes its next run.
@@ -395,8 +1014,14 @@ value MAX_WAIT_MS (60_000)
     /// Replaces the job's schedule with an already-parsed `Schedule` and recomputes its next run.
     + fn reschedule_to(schedule: Schedule) {
         this.schedule = schedule
+        this.one_shot = false
         if this.removed || this.paused : return
-        this.due = this.schedule.next_instant(now_seconds() + 1, this.zone)
+        if this.max_runs > 0 && this.started >= this.max_runs {
+            this.due = null
+            return
+        }
+        this.due = this.schedule.next_instant(this.scheduler.now_seconds() + 1, this.zone)
+        this.scheduler.resample_jitter(this)
         this.scheduler.poke()
     }
 
@@ -405,11 +1030,18 @@ value MAX_WAIT_MS (60_000)
         if this.removed : return
         this.removed = true
         this.paused = false
+        this.queued = false
         this.due = null
         this.scheduler.on_remove(this)
     }
 }
 
-fn now_seconds() int {
-    return floor_div(time.unix_us().to(int), 1_000_000)
+fn bytes_eq(a: local &[u8], b: local &[u8]) bool {
+    if a.length != b.length : return false
+    let i: uint = 0
+    while i < a.length {
+        if a[i] != b[i] : return false
+        i++
+    }
+    return true
 }

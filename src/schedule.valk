@@ -1,3 +1,4 @@
+use valk.io
 use valk.time
 
 value ALL_DAYS (0xFFFF_FFFE)
@@ -21,7 +22,8 @@ fn empty_day_cache() DayCache $inline {
 /// A parsed cron expression: the times it matches, and the next and previous ones.
 ///
 /// Make one with `cron.parse` or `cron.parse_bytes`. A schedule matches wall-clock times, so
-/// `next` and `prev` work in the time zone of the `DateTime` they are given:
+/// `next` and `prev` work in the schedule's `zone` (if parsed with `CRON_TZ=`/`TZ=`) or the time
+/// zone of the `DateTime` they are given:
 ///
 /// ```valk
 /// let schedule = cron.parse("30 9 * * MON-FRI") ! panic(E.message)
@@ -30,14 +32,19 @@ fn empty_day_cache() DayCache $inline {
 /// ```
 ///
 /// For allocation-free hot paths, use `next_unix`, `prev_unix`, `matches_unix`,
-/// `next_unix_batch`, and `prev_unix_batch` with Unix seconds directly.
+/// `next_unix_batch`, `prev_unix_batch`, `count_between_unix`, and `each_between_unix` with Unix
+/// seconds directly.
 ///
 /// Around daylight saving changes a time that the clocks skip does not run, and a time that
 /// happens twice runs once, at its first occurrence. A schedule that runs every hour (`*` in
 /// the hour field) keeps running at its minutes through both passes of a repeated hour.
+/// `@every <duration>` schedules fire at whole-second multiples of the interval since Unix epoch,
+/// unaffected by DST transitions.
 + class Schedule {
     /// The expression the schedule was parsed from.
     ~+ expression: String
+    /// The time zone embedded via `CRON_TZ=` or `TZ=`, or `null` when none was specified.
+    ~+ zone: ?time.Zone (null)
     seconds: u64 (0)
     minutes: u64 (0)
     hours: u64 (0)
@@ -59,10 +66,50 @@ fn empty_day_cache() DayCache $inline {
     plain_dom: bool (false)
     // True when day matching depends on the weekday of the 1st of the month
     needs_weekday: bool (true)
+    // Positive for `@every <duration>` schedules; 0 for standard cron schedules
+    interval_seconds: int (0)
+    // Year filter for 7-field schedules
+    has_year_filter: bool (false)
+    min_year: int (1)
+    max_year: int (9999)
+    years: ?Array[YearRange] (null)
 
     /// Returns the original expression text.
     + fn to_string() String $auto {
         return this.expression
+    }
+
+    /// Returns the interval duration for an `@every <duration>` schedule, or `null` for standard
+    /// cron field schedules.
+    + fn interval() ?time.Duration {
+        if this.interval_seconds <= 0 : return null
+        return time.Duration.of_seconds(this.interval_seconds)
+    }
+
+    /// Returns the normalized canonical cron expression string (round-trips through `cron.parse`).
+    + fn canonical() String {
+        let buf = ByteBuffer.new(32)
+        this.canonical_into(buf) _
+        return buf.into_string()
+    }
+
+    /// Writes the normalized canonical cron expression to `out` without heap allocations and
+    /// returns the number of bytes written.
+    + fn canonical_into(out: io.Writer) uint !io.IoError {
+        return write_canonical_into(this, out) !>
+    }
+
+    /// Returns a human-readable English description of the schedule.
+    + fn describe() String {
+        let buf = ByteBuffer.new(64)
+        this.describe_into(buf) _
+        return buf.into_string()
+    }
+
+    /// Writes a human-readable English description of the schedule to `out` without heap
+    /// allocations and returns the number of bytes written.
+    + fn describe_into(out: io.Writer) uint !io.IoError {
+        return write_describe_into(this, out) !>
     }
 
     /// Returns whether this schedule matches the exact same set of wall-clock times as `other`.
@@ -70,6 +117,26 @@ fn empty_day_cache() DayCache $inline {
     /// Structural equivalence is checked rather than expression spelling, so `@hourly` equals
     /// `0 * * * *` and `0 0 * * 7` equals `0 0 ? * SUN`.
     + fn equals(other: Schedule) bool $eq {
+        let tz1 = this.zone
+        let tz2 = other.zone
+        if isset(tz1) != isset(tz2) : return false
+        if isset(tz1) && isset(tz2) && tz1.name != tz2.name : return false
+        if this.interval_seconds != other.interval_seconds : return false
+        if this.interval_seconds > 0 : return true
+
+        if this.has_year_filter != other.has_year_filter : return false
+        if this.has_year_filter {
+            if this.min_year != other.min_year || this.max_year != other.max_year : return false
+            let y = this.min_year
+            while y <= this.max_year {
+                let ny1 = this.next_matching_year(y)
+                let ny2 = other.next_matching_year(y)
+                if ny1 != ny2 : return false
+                if ny1 >= 10000 : break
+                y = ny1 + 1
+            }
+        }
+
         if this.seconds != other.seconds || this.minutes != other.minutes || this.hours != other.hours || this.months != other.months {
             return false
         }
@@ -100,86 +167,193 @@ fn empty_day_cache() DayCache $inline {
         return true
     }
 
-    /// Returns the first time strictly after `after` that the schedule matches, in the zone of `after`.
+    /// Returns the first time strictly after `after` that the schedule matches, in the schedule's
+    /// zone (when set via `CRON_TZ=`/`TZ=`) or the zone of `after`.
     ///
     /// Times are whole seconds; `null` when there is none before the year 10000.
     + fn next(after: time.DateTime) ?time.DateTime {
-        let zone = after.zone()
+        let zone = this.zone ?? after.zone()
         let found = this.next_instant(floor_div(after.unix_us(), 1_000_000) + 1, zone)
         if !isset(found) : return null
         return to_datetime(found, zone)
     }
 
-    /// Returns the first time at or after `at` that the schedule matches, in the zone of `at`.
+    /// Returns the first time at or after `at` that the schedule matches, in the schedule's zone
+    /// or the zone of `at`.
     ///
     /// Whole seconds are compared against `at` (so `12:00:00.000001` is after `12:00:00`);
     /// returns `null` when there is none before the year 10000.
     + fn next_or_same(at: time.DateTime) ?time.DateTime {
-        let zone = at.zone()
+        let zone = this.zone ?? at.zone()
         let found = this.next_instant(floor_div(at.unix_us() + 999_999, 1_000_000), zone)
         if !isset(found) : return null
         return to_datetime(found, zone)
     }
 
-    /// Returns the last time strictly before `before` that the schedule matches, in the zone of `before`.
+    /// Returns the last time strictly before `before` that the schedule matches, in the schedule's
+    /// zone or the zone of `before`.
     ///
     /// `null` when there is none after the year 1.
     + fn prev(before: time.DateTime) ?time.DateTime {
-        let zone = before.zone()
+        let zone = this.zone ?? before.zone()
         let found = this.prev_instant(floor_div(before.unix_us() + 999_999, 1_000_000) - 1, zone)
         if !isset(found) : return null
         return to_datetime(found, zone)
     }
 
-    /// Returns the last time at or before `at` that the schedule matches, in the zone of `at`.
+    /// Returns the last time at or before `at` that the schedule matches, in the schedule's zone
+    /// or the zone of `at`.
     ///
     /// `null` when there is none after the year 1.
     + fn prev_or_same(at: time.DateTime) ?time.DateTime {
-        let zone = at.zone()
+        let zone = this.zone ?? at.zone()
         let found = this.prev_instant(floor_div(at.unix_us(), 1_000_000), zone)
         if !isset(found) : return null
         return to_datetime(found, zone)
     }
 
+    /// Returns up to `count` consecutive matching times strictly after `after`, in chronological
+    /// order.
+    + fn next_n(after: time.DateTime, count: uint) Array[time.DateTime] {
+        let out = Array[time.DateTime]{}
+        if count == 0 : return out
+        let zone = this.zone ?? after.zone()
+        let fixed = fixed_offset_of(zone)
+        let cursor = floor_div(after.unix_us(), 1_000_000) + 1
+        let cache = empty_day_cache()
+        let i: uint = 0
+        while i < count {
+            let found = this.step_next(cursor, zone, fixed, &cache)
+            if !isset(found) : break
+            let dt = to_datetime(found, zone)
+            if !isset(dt) : break
+            out.append(dt)
+            i++
+            if found >= END_SECOND + SECONDS_PER_DAY : break
+            cursor = found + 1
+        }
+        return out
+    }
+
+    /// Returns up to `count` consecutive matching times strictly before `before`, latest first.
+    + fn prev_n(before: time.DateTime, count: uint) Array[time.DateTime] {
+        let out = Array[time.DateTime]{}
+        if count == 0 : return out
+        let zone = this.zone ?? before.zone()
+        let fixed = fixed_offset_of(zone)
+        let cursor = floor_div(before.unix_us() + 999_999, 1_000_000) - 1
+        let cache = empty_day_cache()
+        let i: uint = 0
+        while i < count {
+            let found = this.step_prev(cursor, zone, fixed, &cache)
+            if !isset(found) : break
+            let dt = to_datetime(found, zone)
+            if !isset(dt) : break
+            out.append(dt)
+            i++
+            if found <= FIRST_SECOND - SECONDS_PER_DAY : break
+            cursor = found - 1
+        }
+        return out
+    }
+
+    /// Returns the duration until the next matching time strictly after `from`, or `null` when
+    /// there is none before the year 10000.
+    + fn until_next(from: time.DateTime) ?time.Duration {
+        let zone = this.zone ?? from.zone()
+        let found = this.next_instant(floor_div(from.unix_us(), 1_000_000) + 1, zone)
+        if !isset(found) : return null
+        return time.Duration.of_us(found * 1_000_000 - from.unix_us())
+    }
+
+    /// Returns the number of seconds until the next matching Unix second strictly after
+    /// `from_unix_sec`, or `null` when there is none before the year 10000.
+    ///
+    /// Uses `zone` when given, otherwise the schedule's `CRON_TZ=`/`TZ=` zone, or UTC.
+    + fn until_next_unix(from_unix_sec: int, zone: ?time.Zone (null)) ?int {
+        let found = this.next_unix(from_unix_sec, zone)
+        if !isset(found) : return null
+        return found - from_unix_sec
+    }
+
+    /// Returns whether the schedule is due at `at`.
+    ///
+    /// When `since` is `null`, returns `true` if `at` (to the second) is an actual firing instant
+    /// (respecting DST fall-back deduplication). When `since` is given, returns `true` if at least
+    /// one scheduled firing occurred strictly after `since` and at or before `at`.
+    + fn is_due(at: time.DateTime, since: ?time.DateTime (null)) bool {
+        let zone = this.zone ?? at.zone()
+        let at_s = floor_div(at.unix_us(), 1_000_000)
+        if isset(since) {
+            let start_s = floor_div(since.unix_us(), 1_000_000) + 1
+            if start_s > at_s : return false
+            let found = this.next_instant(start_s, zone)
+            return isset(found) && found <= at_s
+        }
+        let found = this.next_instant(at_s, zone)
+        return isset(found) && found == at_s
+    }
+
+    /// Zero-allocation Unix-second version of `is_due`.
+    ///
+    /// Uses `zone` when given, otherwise the schedule's `CRON_TZ=`/`TZ=` zone, or UTC.
+    + fn is_due_unix(unix_sec: int, since_unix_sec: ?int (null), zone: ?time.Zone (null)) bool {
+        let z = zone ?? this.zone
+        if isset(since_unix_sec) {
+            if since_unix_sec >= unix_sec : return false
+            let found = this.next_unix(since_unix_sec, z)
+            return isset(found) && found <= unix_sec
+        }
+        let cache = empty_day_cache()
+        let found = this.next_instant_opt(unix_sec, z, &cache)
+        return isset(found) && found == unix_sec
+    }
+
     /// Returns the first Unix second strictly after `after_unix_sec` that the schedule matches.
     ///
-    /// Uses UTC when `zone` is `null`. Performs no heap allocations; returns `null` when there
-    /// is no matching time before the year 10000.
+    /// Uses `zone` when given, otherwise the schedule's `CRON_TZ=`/`TZ=` zone, or UTC. Performs no
+    /// heap allocations; returns `null` when there is no matching time before the year 10000.
     + fn next_unix(after_unix_sec: int, zone: ?time.Zone (null)) ?int {
         if after_unix_sec >= END_SECOND + SECONDS_PER_DAY : return null
         let start = after_unix_sec < FIRST_SECOND - SECONDS_PER_DAY ? FIRST_SECOND - SECONDS_PER_DAY : after_unix_sec + 1
+        let z = zone ?? this.zone
         let cache = empty_day_cache()
-        if !isset(zone) : return this.next_instant_fixed(start, 0, &cache)
-        return this.next_instant_cached(start, zone, &cache)
+        return this.next_instant_opt(start, z, &cache)
     }
 
     /// Returns the last Unix second strictly before `before_unix_sec` that the schedule matches.
     ///
-    /// Uses UTC when `zone` is `null`. Performs no heap allocations; returns `null` when there
-    /// is no matching time in or after year 1.
+    /// Uses `zone` when given, otherwise the schedule's `CRON_TZ=`/`TZ=` zone, or UTC. Performs no
+    /// heap allocations; returns `null` when there is no matching time in or after year 1.
     + fn prev_unix(before_unix_sec: int, zone: ?time.Zone (null)) ?int {
         if before_unix_sec <= FIRST_SECOND - SECONDS_PER_DAY : return null
         let end = before_unix_sec > END_SECOND + SECONDS_PER_DAY ? END_SECOND + SECONDS_PER_DAY : before_unix_sec - 1
+        let z = zone ?? this.zone
         let cache = empty_day_cache()
-        if !isset(zone) : return this.prev_instant_fixed(end, 0, &cache)
-        return this.prev_instant_cached(end, zone, &cache)
+        return this.prev_instant_opt(end, z, &cache)
     }
 
-    /// Returns whether the wall-clock time of `unix_sec` in `zone` (UTC when `null`) matches.
+    /// Returns whether the wall-clock time of `unix_sec` in `zone` (schedule's zone or UTC when
+    /// `null`) matches.
     ///
     /// Performs no heap allocations; returns `false` outside years 1 to 9999.
     + fn matches_unix(unix_sec: int, zone: ?time.Zone (null)) bool {
         if unix_sec < FIRST_SECOND - SECONDS_PER_DAY || unix_sec > END_SECOND + SECONDS_PER_DAY : return false
+        let z = zone ?? this.zone
         let off: int = 0
-        if isset(zone) : off = fixed_offset_of(zone) ?? zone.offset_at(unix_sec)
+        if isset(z) : off = fixed_offset_of(z) ?? z.offset_at(unix_sec)
         let wall = unix_sec + off
         if wall < FIRST_SECOND || wall >= END_SECOND : return false
+        if this.interval_seconds > 0 {
+            return unix_sec % this.interval_seconds == 0
+        }
         let days = floor_div(wall, SECONDS_PER_DAY)
         let rest = (wall - days * SECONDS_PER_DAY).to(uint)
         if (this.seconds >> (rest % 60)) & 1 == 0 : return false
         if (this.minutes >> (rest / 60 % 60)) & 1 == 0 : return false
         if (this.hours >> (rest / 3600)) & 1 == 0 : return false
         let date = civil_from_days(days)
+        if this.has_year_filter && !this.matches_year(date.year) : return false
         if (this.months >> date.month) & 1 == 0 : return false
         let dm = this.day_mask(date.year, date.month)
         return (dm >> date.day) & 1 == 1
@@ -188,15 +362,42 @@ fn empty_day_cache() DayCache $inline {
     /// Fills `out` with up to `out.length` consecutive matching Unix seconds strictly after
     /// `after_unix_sec`, in chronological order, and returns the number of timestamps written.
     ///
-    /// Uses UTC when `zone` is `null`. Performs zero heap allocations and caches month day masks
-    /// across entries.
+    /// Uses `zone` when given, otherwise the schedule's `CRON_TZ=`/`TZ=` zone, or UTC. Performs
+    /// zero heap allocations and caches month day masks across entries.
     + fn next_unix_batch(after_unix_sec: int, out: local mut &[int], zone: ?time.Zone (null)) uint {
         if out.length == 0 || after_unix_sec >= END_SECOND + SECONDS_PER_DAY : return 0
         let cursor = after_unix_sec < FIRST_SECOND - SECONDS_PER_DAY ? FIRST_SECOND - SECONDS_PER_DAY : after_unix_sec + 1
-        let cache = empty_day_cache()
+        let z = zone ?? this.zone
         let count: uint = 0
         let cap = out.length
-        if !isset(zone) {
+        if this.interval_seconds > 0 {
+            let iv = this.interval_seconds
+            let found = this.next_interval(cursor, z)
+            if !isset(found) : return 0
+            let cur = found
+            let fixed = isset(z) ? fixed_offset_of(z) : 0
+            if isset(fixed) {
+                let max_t = END_SECOND - fixed
+                while count < cap && cur < max_t {
+                    out[count] = cur
+                    count++
+                    if cur > max_t - iv : break
+                    cur += iv
+                }
+                return count
+            }
+            while count < cap {
+                out[count] = cur
+                count++
+                if cur >= END_SECOND + SECONDS_PER_DAY - iv : break
+                cur += iv
+                let off = isset(z) ? z.offset_at(cur) : 0
+                if cur + off >= END_SECOND : break
+            }
+            return count
+        }
+        let cache = empty_day_cache()
+        if !isset(z) {
             while count < cap {
                 let found = this.next_instant_fixed(cursor, 0, &cache)
                 if !isset(found) : break
@@ -207,7 +408,7 @@ fn empty_day_cache() DayCache $inline {
             }
             return count
         }
-        let fixed = fixed_offset_of(zone)
+        let fixed = fixed_offset_of(z)
         if isset(fixed) {
             while count < cap {
                 let found = this.next_instant_fixed(cursor, fixed, &cache)
@@ -220,7 +421,7 @@ fn empty_day_cache() DayCache $inline {
             return count
         }
         while count < cap {
-            let found = this.next_instant_dst(cursor, zone, &cache)
+            let found = this.next_instant_dst(cursor, z, &cache)
             if !isset(found) : break
             out[count] = found
             count++
@@ -233,15 +434,42 @@ fn empty_day_cache() DayCache $inline {
     /// Fills `out` with up to `out.length` consecutive matching Unix seconds strictly before
     /// `before_unix_sec`, latest first, and returns the number of timestamps written.
     ///
-    /// Uses UTC when `zone` is `null`. Performs zero heap allocations and caches month day masks
-    /// across entries.
+    /// Uses `zone` when given, otherwise the schedule's `CRON_TZ=`/`TZ=` zone, or UTC. Performs
+    /// zero heap allocations and caches month day masks across entries.
     + fn prev_unix_batch(before_unix_sec: int, out: local mut &[int], zone: ?time.Zone (null)) uint {
         if out.length == 0 || before_unix_sec <= FIRST_SECOND - SECONDS_PER_DAY : return 0
         let cursor = before_unix_sec > END_SECOND + SECONDS_PER_DAY ? END_SECOND + SECONDS_PER_DAY : before_unix_sec - 1
-        let cache = empty_day_cache()
+        let z = zone ?? this.zone
         let count: uint = 0
         let cap = out.length
-        if !isset(zone) {
+        if this.interval_seconds > 0 {
+            let iv = this.interval_seconds
+            let found = this.prev_interval(cursor, z)
+            if !isset(found) : return 0
+            let cur = found
+            let fixed = isset(z) ? fixed_offset_of(z) : 0
+            if isset(fixed) {
+                let min_t = FIRST_SECOND - fixed
+                while count < cap && cur >= min_t {
+                    out[count] = cur
+                    count++
+                    if cur < min_t + iv : break
+                    cur -= iv
+                }
+                return count
+            }
+            while count < cap {
+                out[count] = cur
+                count++
+                if cur < FIRST_SECOND - SECONDS_PER_DAY + iv : break
+                cur -= iv
+                let off = isset(z) ? z.offset_at(cur) : 0
+                if cur + off < FIRST_SECOND : break
+            }
+            return count
+        }
+        let cache = empty_day_cache()
+        if !isset(z) {
             while count < cap {
                 let found = this.prev_instant_fixed(cursor, 0, &cache)
                 if !isset(found) : break
@@ -252,7 +480,7 @@ fn empty_day_cache() DayCache $inline {
             }
             return count
         }
-        let fixed = fixed_offset_of(zone)
+        let fixed = fixed_offset_of(z)
         if isset(fixed) {
             while count < cap {
                 let found = this.prev_instant_fixed(cursor, fixed, &cache)
@@ -265,12 +493,64 @@ fn empty_day_cache() DayCache $inline {
             return count
         }
         while count < cap {
-            let found = this.prev_instant_dst(cursor, zone, &cache)
+            let found = this.prev_instant_dst(cursor, z, &cache)
             if !isset(found) : break
             out[count] = found
             count++
             if found <= FIRST_SECOND - SECONDS_PER_DAY : break
             cursor = found - 1
+        }
+        return count
+    }
+
+    /// Visits each matching Unix second in `[from_unix_sec, to_unix_sec]` inclusive without heap
+    /// allocations, invoking `visit(unix_sec)` for each match. Stops early when `visit` returns
+    /// `false`. Returns the number of matches visited.
+    ///
+    /// Uses `zone` when given, otherwise the schedule's `CRON_TZ=`/`TZ=` zone, or UTC.
+    + fn each_between_unix(from_unix_sec: int, to_unix_sec: int, visit: local fn(int)(bool), zone: ?time.Zone (null)) uint {
+        if from_unix_sec > to_unix_sec : return 0
+        let z = zone ?? this.zone
+        let count: uint = 0
+        let cursor = from_unix_sec
+        let cache = empty_day_cache()
+        while cursor <= to_unix_sec {
+            let found = this.next_instant_opt(cursor, z, &cache)
+            if !isset(found) || found > to_unix_sec : break
+            count++
+            if !visit(found) : break
+            if found >= to_unix_sec || found >= END_SECOND + SECONDS_PER_DAY : break
+            cursor = found + 1
+        }
+        return count
+    }
+
+    /// Returns how many times the schedule matches in `[from_unix_sec, to_unix_sec]` inclusive
+    /// without heap allocations.
+    ///
+    /// Uses `zone` when given, otherwise the schedule's `CRON_TZ=`/`TZ=` zone, or UTC.
+    + fn count_between_unix(from_unix_sec: int, to_unix_sec: int, zone: ?time.Zone (null)) uint {
+        if from_unix_sec > to_unix_sec : return 0
+        let z = zone ?? this.zone
+        if this.interval_seconds > 0 {
+            let first = this.next_interval(from_unix_sec, z)
+            if !isset(first) || first > to_unix_sec : return 0
+            let last = this.prev_interval(to_unix_sec, z)
+            if !isset(last) || last < first : return 0
+            return ((last - first) / this.interval_seconds + 1).to(uint)
+        }
+        if !isset(z) : return this.count_between_fixed(from_unix_sec, to_unix_sec, 0)
+        let fixed = fixed_offset_of(z)
+        if isset(fixed) : return this.count_between_fixed(from_unix_sec, to_unix_sec, fixed)
+        let cache = empty_day_cache()
+        let count: uint = 0
+        let cursor = from_unix_sec
+        while cursor <= to_unix_sec {
+            let found = this.next_instant_dst(cursor, z, &cache)
+            if !isset(found) || found > to_unix_sec : break
+            count++
+            if found >= to_unix_sec || found >= END_SECOND + SECONDS_PER_DAY : break
+            cursor = found + 1
         }
         return count
     }
@@ -285,7 +565,7 @@ fn empty_day_cache() DayCache $inline {
     /// }
     /// ```
     + fn upcoming(after: time.DateTime) Upcoming {
-        let zone = after.zone()
+        let zone = this.zone ?? after.zone()
         return Upcoming {
             schedule: this
             zone: zone
@@ -299,7 +579,7 @@ fn empty_day_cache() DayCache $inline {
     /// Returns the times strictly before `before`, latest first, for `each`. They run back to the
     /// year 1, so `break` out.
     + fn previous(before: time.DateTime) Previous {
-        let zone = before.zone()
+        let zone = this.zone ?? before.zone()
         return Previous {
             schedule: this
             zone: zone
@@ -311,11 +591,11 @@ fn empty_day_cache() DayCache $inline {
     }
 
     /// Returns the matching times between `from` and `to` inclusive (`from <= at <= to`), in the
-    /// zone of `from`, for `each`.
+    /// schedule's zone or the zone of `from`, for `each`.
     ///
     /// Yields nothing when `from` is after `to`.
     + fn between(from: time.DateTime, to: time.DateTime) Between {
-        let zone = from.zone()
+        let zone = this.zone ?? from.zone()
         let start = floor_div(from.unix_us() + 999_999, 1_000_000)
         let end = floor_div(to.unix_us(), 1_000_000)
         return Between {
@@ -329,37 +609,76 @@ fn empty_day_cache() DayCache $inline {
         }
     }
 
-    /// Returns how many times the schedule matches between `from` and `to` inclusive, in the zone
-    /// of `from`.
+    /// Returns how many times the schedule matches between `from` and `to` inclusive, in the
+    /// schedule's zone or the zone of `from`.
     + fn count_between(from: time.DateTime, to: time.DateTime) uint {
         let start = floor_div(from.unix_us() + 999_999, 1_000_000)
         let end = floor_div(to.unix_us(), 1_000_000)
         if start > end : return 0
-        let zone = from.zone()
-        let fixed = fixed_offset_of(zone)
-        if isset(fixed) {
-            return this.count_between_fixed(start, end, fixed)
-        }
-        let cache = empty_day_cache()
-        let count: uint = 0
-        let cursor = start
-        while cursor <= end {
-            let found = this.next_instant_dst(cursor, zone, &cache)
-            if !isset(found) || found > end : break
-            count++
-            cursor = found + 1
-        }
-        return count
+        let zone = this.zone ?? from.zone()
+        return this.count_between_unix(start, end, zone)
     }
 
     /// Returns whether the wall-clock time of `at`, to the second, matches the schedule.
     + fn matches(at: time.DateTime) bool {
+        if this.interval_seconds > 0 {
+            return this.matches_unix(floor_div(at.unix_us(), 1_000_000), this.zone ?? at.zone())
+        }
+        let tz = this.zone
+        if isset(tz) && tz.name != at.zone().name {
+            return this.matches_unix(floor_div(at.unix_us(), 1_000_000), tz)
+        }
+        if this.has_year_filter && !this.matches_year(at.year()) : return false
         if (this.seconds >> at.second()) & 1 == 0 : return false
         if (this.minutes >> at.minute()) & 1 == 0 : return false
         if (this.hours >> at.hour()) & 1 == 0 : return false
         if (this.months >> at.month()) & 1 == 0 : return false
         let days = this.day_mask(at.year(), at.month())
         return (days >> at.day()) & 1 == 1
+    }
+
+    fn matches_year(year: int) bool {
+        if !this.has_year_filter : return true
+        if year < this.min_year || year > this.max_year : return false
+        let yrs = this.years
+        if !isset(yrs) : return true
+        each yrs as r {
+            if year >= r.start && year <= r.end && (year - r.start) % r.step == 0 : return true
+        }
+        return false
+    }
+
+    fn next_matching_year(from: int) int {
+        if !this.has_year_filter : return from
+        if from > this.max_year : return 10000
+        if from < this.min_year : return this.min_year
+        let yrs = this.years
+        if !isset(yrs) : return from
+        let best: int = 10000
+        each yrs as r {
+            if from <= r.end {
+                let cand = from <= r.start ? r.start : r.start + ((from - r.start + r.step - 1) / r.step) * r.step
+                if cand <= r.end && cand < best : best = cand
+            }
+        }
+        return best
+    }
+
+    fn prev_matching_year(from: int) int {
+        if !this.has_year_filter : return from
+        if from < this.min_year : return 0
+        if from > this.max_year : return this.max_year
+        let yrs = this.years
+        if !isset(yrs) : return from
+        let best: int = 0
+        each yrs as r {
+            if from >= r.start {
+                let cap = from < r.end ? from : r.end
+                let cand = r.start + ((cap - r.start) / r.step) * r.step
+                if cand <= cap && cand > best : best = cand
+            }
+        }
+        return best
     }
 
     // The days of a month the schedule matches, as bits 1 to 31
@@ -476,6 +795,7 @@ fn empty_day_cache() DayCache $inline {
         let c2 = civil_from_days(d2)
 
         if d1 == d2 {
+            if this.has_year_filter && !this.matches_year(c1.year) : return 0
             if (this.months >> c1.month) & 1 == 0 : return 0
             if (this.day_mask(c1.year, c1.month) >> c1.day) & 1 == 0 : return 0
             return this.count_in_day(sod1, sod2)
@@ -484,20 +804,28 @@ fn empty_day_cache() DayCache $inline {
         let total: uint = 0
         let per_day = this.hours.count_ones() * this.minutes.count_ones() * this.seconds.count_ones()
 
-        if (this.months >> c1.month) & 1 == 1 && (this.day_mask(c1.year, c1.month) >> c1.day) & 1 == 1 {
+        if (!this.has_year_filter || this.matches_year(c1.year))
+            && (this.months >> c1.month) & 1 == 1
+            && (this.day_mask(c1.year, c1.month) >> c1.day) & 1 == 1 {
             total += this.count_in_day(sod1, 86_399)
         }
-        if (this.months >> c2.month) & 1 == 1 && (this.day_mask(c2.year, c2.month) >> c2.day) & 1 == 1 {
+        if (!this.has_year_filter || this.matches_year(c2.year))
+            && (this.months >> c2.month) & 1 == 1
+            && (this.day_mask(c2.year, c2.month) >> c2.day) & 1 == 1 {
             total += this.count_in_day(0, sod2)
         }
 
         if d1 + 1 <= d2 - 1 {
             if c1.year == c2.year && c1.month == c2.month {
-                if (this.months >> c1.month) & 1 == 1 && c1.day + 1 <= c2.day - 1 {
+                if (!this.has_year_filter || this.matches_year(c1.year))
+                    && (this.months >> c1.month) & 1 == 1
+                    && c1.day + 1 <= c2.day - 1 {
                     total += bits_in_range(this.day_mask(c1.year, c1.month), c1.day + 1, c2.day - 1).count_ones() * per_day
                 }
             } else {
-                if (this.months >> c1.month) & 1 == 1 && c1.day < 31 {
+                if (!this.has_year_filter || this.matches_year(c1.year))
+                    && (this.months >> c1.month) & 1 == 1
+                    && c1.day < 31 {
                     total += bits_in_range(this.day_mask(c1.year, c1.month), c1.day + 1, 31).count_ones() * per_day
                 }
                 let y = c1.year
@@ -508,12 +836,19 @@ fn empty_day_cache() DayCache $inline {
                         m = 1
                         continue
                     }
+                    if this.has_year_filter && !this.matches_year(y) {
+                        y = this.next_matching_year(y)
+                        m = 1
+                        continue
+                    }
                     if (this.months >> m) & 1 == 1 {
                         total += this.day_mask(y, m).count_ones() * per_day
                     }
                     m++
                 }
-                if (this.months >> c2.month) & 1 == 1 && c2.day > 1 {
+                if (!this.has_year_filter || this.matches_year(c2.year))
+                    && (this.months >> c2.month) & 1 == 1
+                    && c2.day > 1 {
                     total += bits_in_range(this.day_mask(c2.year, c2.month), 1, c2.day - 1).count_ones() * per_day
                 }
             }
@@ -535,6 +870,18 @@ fn empty_day_cache() DayCache $inline {
         let minute = rest / 60 % 60
         let second = rest % 60
         while year < 10000 {
+            if this.has_year_filter {
+                let ny = this.next_matching_year(year)
+                if ny >= 10000 : return null
+                if ny != year {
+                    year = ny
+                    month = 1
+                    day = 1
+                    hour = 0
+                    minute = 0
+                    second = 0
+                }
+            }
             let m = next_bit(this.months, month)
             if m > 12 {
                 year++
@@ -616,6 +963,18 @@ fn empty_day_cache() DayCache $inline {
         let minute = rest / 60 % 60
         let second = rest % 60
         while year > 0 {
+            if this.has_year_filter {
+                let py = this.prev_matching_year(year)
+                if py == 0 : return null
+                if py != year {
+                    year = py
+                    month = 12
+                    day = 31
+                    hour = 23
+                    minute = 59
+                    second = 59
+                }
+            }
             let m = prev_bit(this.months, month)
             if m == 0 {
                 year--
@@ -700,6 +1059,42 @@ fn empty_day_cache() DayCache $inline {
         return null
     }
 
+    fn next_interval(start: int, zone: ?time.Zone) ?int {
+        let iv = this.interval_seconds
+        if start >= END_SECOND + SECONDS_PER_DAY : return null
+        if start < FIRST_SECOND - SECONDS_PER_DAY : start = FIRST_SECOND - SECONDS_PER_DAY
+        let t = floor_div(start + iv - 1, iv) * iv
+        while true {
+            if t >= END_SECOND + SECONDS_PER_DAY : return null
+            let off: int = 0
+            if isset(zone) : off = fixed_offset_of(zone) ?? zone.offset_at(t)
+            let wall = t + off
+            if wall >= END_SECOND : return null
+            if wall >= FIRST_SECOND : return t
+            let need = FIRST_SECOND - wall
+            let steps = (need + iv - 1) / iv
+            t += steps * iv
+        }
+    }
+
+    fn prev_interval(end: int, zone: ?time.Zone) ?int {
+        let iv = this.interval_seconds
+        if end < FIRST_SECOND - SECONDS_PER_DAY : return null
+        if end > END_SECOND + SECONDS_PER_DAY : end = END_SECOND + SECONDS_PER_DAY
+        let t = floor_div(end, iv) * iv
+        while true {
+            if t < FIRST_SECOND - SECONDS_PER_DAY : return null
+            let off: int = 0
+            if isset(zone) : off = fixed_offset_of(zone) ?? zone.offset_at(t)
+            let wall = t + off
+            if wall < FIRST_SECOND : return null
+            if wall < END_SECOND : return t
+            let over = wall - (END_SECOND - 1)
+            let steps = (over + iv - 1) / iv
+            t -= steps * iv
+        }
+    }
+
     // Fast path for UTC and fixed-offset zones (zero zone.offset_at lookups)
     fn next_instant_fixed(start: int, off: int, cache: local mut &DayCache) ?int {
         if start >= END_SECOND - off : return null
@@ -717,13 +1112,39 @@ fn empty_day_cache() DayCache $inline {
         return m - off
     }
 
+    fn next_instant_opt(start: int, zone: ?time.Zone, cache: local mut &DayCache) ?int {
+        if this.interval_seconds > 0 : return this.next_interval(start, zone)
+        if !isset(zone) : return this.next_instant_fixed(start, 0, cache)
+        return this.next_instant_cached(start, zone, cache)
+    }
+
+    fn prev_instant_opt(end: int, zone: ?time.Zone, cache: local mut &DayCache) ?int {
+        if this.interval_seconds > 0 : return this.prev_interval(end, zone)
+        if !isset(zone) : return this.prev_instant_fixed(end, 0, cache)
+        return this.prev_instant_cached(end, zone, cache)
+    }
+
+    fn step_next(cursor: int, zone: time.Zone, fixed: ?int, cache: local mut &DayCache) ?int $inline {
+        if this.interval_seconds > 0 : return this.next_interval(cursor, zone)
+        if isset(fixed) : return this.next_instant_fixed(cursor, fixed, cache)
+        return this.next_instant_dst(cursor, zone, cache)
+    }
+
+    fn step_prev(cursor: int, zone: time.Zone, fixed: ?int, cache: local mut &DayCache) ?int $inline {
+        if this.interval_seconds > 0 : return this.prev_interval(cursor, zone)
+        if isset(fixed) : return this.prev_instant_fixed(cursor, fixed, cache)
+        return this.prev_instant_dst(cursor, zone, cache)
+    }
+
     // The first instant (Unix seconds) at or after `start` the schedule runs at in `zone`
     fn next_instant(start: int, zone: time.Zone) ?int {
+        if this.interval_seconds > 0 : return this.next_interval(start, zone)
         let cache = empty_day_cache()
         return this.next_instant_cached(start, zone, &cache)
     }
 
     fn next_instant_cached(start: int, zone: time.Zone, cache: local mut &DayCache) ?int {
+        if this.interval_seconds > 0 : return this.next_interval(start, zone)
         let fixed = fixed_offset_of(zone)
         if isset(fixed) : return this.next_instant_fixed(start, fixed, cache)
         return this.next_instant_dst(start, zone, cache)
@@ -790,11 +1211,13 @@ fn empty_day_cache() DayCache $inline {
 
     // The last instant at or before `end` the schedule runs at in `zone`
     fn prev_instant(end: int, zone: time.Zone) ?int {
+        if this.interval_seconds > 0 : return this.prev_interval(end, zone)
         let cache = empty_day_cache()
         return this.prev_instant_cached(end, zone, &cache)
     }
 
     fn prev_instant_cached(end: int, zone: time.Zone, cache: local mut &DayCache) ?int {
+        if this.interval_seconds > 0 : return this.prev_interval(end, zone)
         let fixed = fixed_offset_of(zone)
         if isset(fixed) : return this.prev_instant_fixed(end, fixed, cache)
         return this.prev_instant_dst(end, zone, cache)
@@ -866,11 +1289,8 @@ fn empty_day_cache() DayCache $inline {
     /// Returns the next time; throws `end` after the last one before the year 10000.
     + fn _each_next(index: uint) time.DateTime !IterError {
         if this.done : throw .end
-        let fixed = this.fixed_offset
         let cache = this.cache
-        let found = isset(fixed)
-            ? this.schedule.next_instant_fixed(this.cursor, fixed, &cache)
-            : this.schedule.next_instant_dst(this.cursor, this.zone, &cache)
+        let found = this.schedule.step_next(this.cursor, this.zone, this.fixed_offset, &cache)
         this.cache = cache
         if !isset(found) {
             this.done = true
@@ -902,11 +1322,8 @@ fn empty_day_cache() DayCache $inline {
     /// Returns the previous time; throws `end` before the year 1.
     + fn _each_next(index: uint) time.DateTime !IterError {
         if this.done : throw .end
-        let fixed = this.fixed_offset
         let cache = this.cache
-        let found = isset(fixed)
-            ? this.schedule.prev_instant_fixed(this.cursor, fixed, &cache)
-            : this.schedule.prev_instant_dst(this.cursor, this.zone, &cache)
+        let found = this.schedule.step_prev(this.cursor, this.zone, this.fixed_offset, &cache)
         this.cache = cache
         if !isset(found) {
             this.done = true
@@ -942,11 +1359,8 @@ fn empty_day_cache() DayCache $inline {
             this.done = true
             throw .end
         }
-        let fixed = this.fixed_offset
         let cache = this.cache
-        let found = isset(fixed)
-            ? this.schedule.next_instant_fixed(this.cursor, fixed, &cache)
-            : this.schedule.next_instant_dst(this.cursor, this.zone, &cache)
+        let found = this.schedule.step_next(this.cursor, this.zone, this.fixed_offset, &cache)
         this.cache = cache
         if !isset(found) || found > this.end {
             this.done = true

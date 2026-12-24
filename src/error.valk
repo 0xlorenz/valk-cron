@@ -27,3 +27,18 @@
         return this.message
     }
 }
+
+/// Error type thrown by fallible scheduler jobs (`Scheduler.add_fallible`).
++ union JobError {
+    failed(String)
+
+    + get message: String {
+        return match this : String {
+            .failed(msg) => msg
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}

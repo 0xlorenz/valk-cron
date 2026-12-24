@@ -1,0 +1,353 @@
+use cron
+use valk.io
+use valk.time
+
+// Custom io.Writer to exercise the non-ByteBuffer stack-buffered path in `_into` methods
+class CaptureWriter is io.Writer {
+    buf: ByteBuffer (ByteBuffer.new(64))
+    writes: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.writes++
+        return this.buf.write(data)
+    }
+
+    fn text() String {
+        return this.buf.to_string()
+    }
+}
+
+test "7-field cron expressions with year" {
+    // Single year
+    assert(check(nexts("0 0 12 1 1 ? 2026", "2025-01-01T00:00:00Z", 3), "2026-01-01 12:00:00 +00:00"))
+    assert(check(prevs("0 0 12 1 1 ? 2026", "2028-01-01T00:00:00Z", 3), "2026-01-01 12:00:00 +00:00"))
+
+    // Year ranges, lists, and steps
+    assert(check(nexts("0 0 0 1 1 * 2026-2028", "2025-06-01T00:00:00Z", 5), "2026-01-01 00:00:00 +00:00 2027-01-01 00:00:00 +00:00 2028-01-01 00:00:00 +00:00"))
+    assert(check(prevs("0 0 0 1 1 * 2026-2028", "2030-01-01T00:00:00Z", 5), "2028-01-01 00:00:00 +00:00 2027-01-01 00:00:00 +00:00 2026-01-01 00:00:00 +00:00"))
+    assert(check(nexts("0 0 0 1 1 * 2024-2036/4", "2023-01-01T00:00:00Z", 5), "2024-01-01 00:00:00 +00:00 2028-01-01 00:00:00 +00:00 2032-01-01 00:00:00 +00:00 2036-01-01 00:00:00 +00:00"))
+    assert(check(nexts("0 0 0 1 1 * 2026,2030", "2025-01-01T00:00:00Z", 3), "2026-01-01 00:00:00 +00:00 2030-01-01 00:00:00 +00:00"))
+    assert(check(nexts("0 0 0 29 2 * 2024-2032", "2023-01-01T00:00:00Z", 4), "2024-02-29 00:00:00 +00:00 2028-02-29 00:00:00 +00:00 2032-02-29 00:00:00 +00:00"))
+
+    // Wildcard year normalizes to standard 5/6-field equivalence
+    let s7 = cron.parse("0 0 * * * * *") !!
+    let s7_full = cron.parse("0 0 * * * * 1-9999") !!
+    let s5 = cron.parse("0 * * * *") !!
+    assert(s7 == s5)
+    assert(s7_full == s5)
+
+    // matches, matches_unix, count_between, next_unix_batch, prev_unix_batch
+    let sched = cron.parse("0 0 12 1 1 * 2026,2028") !!
+    let d26 = time.DateTime.new(2026, 1, 1, 12, 0, 0) !!
+    let d27 = time.DateTime.new(2027, 1, 1, 12, 0, 0) !!
+    let d28 = time.DateTime.new(2028, 1, 1, 12, 0, 0) !!
+    assert(sched.matches(d26))
+    assert(!sched.matches(d27))
+    assert(sched.matches(d28))
+    assert(sched.matches_unix(d26.unix_seconds()))
+    assert(!sched.matches_unix(d27.unix_seconds()))
+    assert(sched.count_between(time.DateTime.new(2025, 1, 1) !!, time.DateTime.new(2030, 1, 1) !!) == 2)
+    assert(!isset(sched.next(d28)))
+    assert(!isset(sched.prev(d26)))
+
+    let buf = [int]{ 0 x 4 }
+    let n = sched.next_unix_batch((time.DateTime.new(2025, 1, 1) !!).unix_seconds(), buf)
+    assert(n == 2 && buf[0] == d26.unix_seconds() && buf[1] == d28.unix_seconds())
+    let pn = sched.prev_unix_batch((time.DateTime.new(2030, 1, 1) !!).unix_seconds(), buf)
+    assert(pn == 2 && buf[0] == d28.unix_seconds() && buf[1] == d26.unix_seconds())
+
+    // More than 16 comma-separated years (exercises spill to extra_years)
+    let many_years = "0 0 0 1 1 * 2020,2021,2022,2023,2024,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035,2036,2037"
+    assert(cron.is_valid(many_years.view()))
+    let ms = cron.parse(many_years) !!
+    assert(ms.count_between(time.DateTime.new(2019, 1, 1) !!, time.DateTime.new(2040, 1, 1) !!) == 18)
+
+    // Leap-year impossibility detection & year errors
+    assert(parse_error("0 0 0 29 2 * 2025").starts_with("impossible:"))
+    assert(parse_error("0 0 0 29 2 * 2025-2027").starts_with("impossible:"))
+    assert(parse_error("0 0 0 29 2 * 2028") == "")
+    assert(parse_error("0 0 0 1 1 * 2030-2025").starts_with("range:"))
+    assert(parse_error("0 0 0 1 1 * 0").starts_with("range:"))
+    assert(parse_error("0 0 0 1 1 * 10000").starts_with("syntax:"))
+    assert(parse_error("0 0 0 1 1 * */0").starts_with("range:"))
+    assert(parse_error("0 0 0 1 1 * 2026,,2028").starts_with("syntax:"))
+    assert(parse_error("0 0 0 1 1 * L").starts_with("syntax:"))
+}
+
+test "@every duration macro" {
+    let s5m = cron.parse("@every 5m") !!
+    let s300s = cron.parse("@EVERY 300S") !!
+    assert(s5m == s300s)
+    assert(s5m != (cron.parse("*/5 * * * *") !!))
+    let iv = s5m.interval() ?? panic("missing interval")
+    assert(iv == time.Duration.of_minutes(5))
+    assert(!isset((cron.parse("*/5 * * * *") !!).interval()))
+
+    assert(check(nexts("@every 5m", "2026-10-04T12:00:00Z", 3), "2026-10-04 12:05:00 +00:00 2026-10-04 12:10:00 +00:00 2026-10-04 12:15:00 +00:00"))
+    assert(check(nexts("@every 5m", "2026-10-04T12:02:13Z", 2), "2026-10-04 12:05:00 +00:00 2026-10-04 12:10:00 +00:00"))
+    assert(check(prevs("@every 5m", "2026-10-04T12:10:00Z", 3), "2026-10-04 12:05:00 +00:00 2026-10-04 12:00:00 +00:00 2026-10-04 11:55:00 +00:00"))
+
+    // Compound durations
+    let compound = cron.parse("@every 1h30m15s") !!
+    assert((compound.interval() ?? panic("none")) == time.Duration.of_seconds(5415))
+    let week_day = cron.parse("@every 1w2d") !!
+    assert((week_day.interval() ?? panic("none")) == time.Duration.of_days(9))
+
+    // next_or_same, prev_or_same, matches, matches_unix, between, count_between
+    let t0 = time.DateTime.from_iso8601("2026-10-04T12:00:00Z") !!
+    let t1 = time.DateTime.from_iso8601("2026-10-04T12:00:01Z") !!
+    let t_end = time.DateTime.from_iso8601("2026-10-04T12:20:00Z") !!
+    assert(s5m.matches(t0))
+    assert(!s5m.matches(t1))
+    assert(s5m.matches_unix(t0.unix_seconds()))
+    assert(!s5m.matches_unix(t1.unix_seconds()))
+    assert(show(s5m.next_or_same(t0) ?? panic("none")) == "2026-10-04 12:00:00 +00:00")
+    assert(show(s5m.next_or_same(t1) ?? panic("none")) == "2026-10-04 12:05:00 +00:00")
+    assert(show(s5m.prev_or_same(t0) ?? panic("none")) == "2026-10-04 12:00:00 +00:00")
+    assert(show(s5m.prev_or_same(t1) ?? panic("none")) == "2026-10-04 12:00:00 +00:00")
+    assert(s5m.count_between(t0, t_end) == 5)
+
+    // Pre-1970 negative Unix seconds
+    assert(check(nexts("@every 5m", "1969-12-31T23:54:00Z", 2), "1969-12-31 23:55:00 +00:00 1970-01-01 00:00:00 +00:00"))
+    assert(check(prevs("@every 5m", "1970-01-01T00:00:00Z", 2), "1969-12-31 23:55:00 +00:00 1969-12-31 23:50:00 +00:00"))
+
+    // DST transitions: @every 30m maintains exact 1800s spacing across spring-forward and fall-back
+    let ams = "Europe/Amsterdam"
+    assert(check(nexts("@every 30m", "2026-03-29T01:00:00+01:00", 3, ams), "2026-03-29 01:30:00 +01:00 2026-03-29 03:00:00 +02:00 2026-03-29 03:30:00 +02:00"))
+    assert(check(nexts("@every 30m", "2026-10-25T02:00:00+02:00", 4, ams), "2026-10-25 02:30:00 +02:00 2026-10-25 02:00:00 +01:00 2026-10-25 02:30:00 +01:00 2026-10-25 03:00:00 +01:00"))
+
+    // Batch APIs for @every
+    let buf = [int]{ 0 x 5 }
+    let n = s5m.next_unix_batch(t0.unix_seconds(), buf)
+    assert(n == 5 && buf[0] == t0.unix_seconds() + 300 && buf[4] == t0.unix_seconds() + 1500)
+    let pbuf = [int]{ 0 x 5 }
+    let pn = s5m.prev_unix_batch(buf[4] + 1, pbuf)
+    assert(pn == 5 && pbuf[0] == buf[4] && pbuf[4] == buf[0])
+
+    // Error cases
+    assert(parse_error("@every").starts_with("syntax:"))
+    assert(parse_error("@every 5m extra").starts_with("syntax:"))
+    assert(parse_error("@every 0s").starts_with("range:"))
+    assert(parse_error("@every 500ms").starts_with("range:"))
+    assert(parse_error("@every 100us").starts_with("range:"))
+    assert(parse_error("@every 10ns").starts_with("range:"))
+    assert(parse_error("@every -5s").starts_with("syntax:"))
+    assert(parse_error("@every 5").starts_with("syntax:"))
+    assert(parse_error("@every 5x").starts_with("syntax:"))
+    assert(parse_error("@every 999999999999999s").starts_with("range:"))
+}
+
+test "CRON_TZ= and TZ= prefixes" {
+    let s_ams = cron.parse("CRON_TZ=Europe/Amsterdam 30 9 * * MON-FRI") !!
+    let s_tz = cron.parse("  TZ=Europe/Amsterdam 30 9 * * 1-5") !!
+    let s_plain = cron.parse("30 9 * * MON-FRI") !!
+    assert(isset(s_ams.zone) && (s_ams.zone ?? panic("no zone")).name == "Europe/Amsterdam")
+    assert(s_ams == s_tz)
+    assert(s_ams != s_plain)
+
+    // Passing a UTC DateTime evaluates in the schedule's embedded zone (Amsterdam CEST = +02:00)
+    let utc_start = time.DateTime.from_iso8601("2026-10-05T00:00:00Z") !!
+    let nxt = s_ams.next(utc_start) ?? panic("no next")
+    assert(show(nxt) == "2026-10-05 09:30:00 +02:00")
+    assert(s_ams.matches(nxt))
+    // Equivalent UTC instant (07:30Z) also matches s_ams because s_ams evaluates in Europe/Amsterdam
+    let equiv_utc = time.DateTime.from_iso8601("2026-10-05T07:30:00Z") !!
+    assert(s_ams.matches(equiv_utc))
+    assert(s_ams.matches_unix(equiv_utc.unix_seconds()))
+
+    // next_unix defaults to embedded zone when zone arg is null, or allows override
+    assert((s_ams.next_unix(utc_start.unix_seconds()) ?? 0) == equiv_utc.unix_seconds())
+    let utc_override = s_ams.next_unix(utc_start.unix_seconds(), time.utc()) ?? 0
+    assert(utc_override == (time.DateTime.from_iso8601("2026-10-05T09:30:00Z") !!).unix_seconds())
+
+    // CRON_TZ with macros and @every
+    let ny_daily = cron.parse("TZ=America/New_York @daily") !!
+    let ny_nxt = ny_daily.next(time.DateTime.from_iso8601("2026-10-04T06:00:00Z") !!) ?? panic("none")
+    assert(show(ny_nxt) == "2026-10-05 00:00:00 -04:00")
+    let tokyo_every = cron.parse("CRON_TZ=Asia/Tokyo @every 1h") !!
+    let tk_nxt = tokyo_every.next(time.DateTime.from_iso8601("2026-10-04T00:00:00Z") !!) ?? panic("none")
+    assert(show(tk_nxt) == "2026-10-04 10:00:00 +09:00")
+
+    // DST skip through CRON_TZ
+    let ams_dst = cron.parse("CRON_TZ=Europe/Amsterdam 30 2 * * *") !!
+    let spring = ams_dst.next(time.DateTime.from_iso8601("2026-03-28T12:00:00Z") !!) ?? panic("none")
+    assert(show(spring) == "2026-03-30 02:30:00 +02:00")
+
+    // Error cases
+    assert(parse_error("CRON_TZ= * * * * *").starts_with("syntax:"))
+    assert(parse_error("TZ= @daily").starts_with("syntax:"))
+    assert(parse_error("CRON_TZ=Mars/Olympus * * * * *").starts_with("syntax:"))
+    assert(parse_error("CRON_TZ=UTC").starts_with("syntax:"))
+    assert(!cron.is_valid("CRON_TZ=Bad/Zone * * * * *".view()))
+    assert(cron.is_valid("CRON_TZ=UTC * * * * *".view()))
+}
+
+test "next_n, prev_n, until_next, is_due, each_between_unix and count_between_unix" {
+    let sched = cron.parse("*/15 9-10 * * *") !!
+    let start = time.DateTime.from_iso8601("2026-10-04T09:00:00Z") !!
+
+    // next_n / prev_n
+    let next3 = sched.next_n(start, 3)
+    assert(next3.length == 3)
+    assert(show(next3[0]) == "2026-10-04 09:15:00 +00:00")
+    assert(show(next3[1]) == "2026-10-04 09:30:00 +00:00")
+    assert(show(next3[2]) == "2026-10-04 09:45:00 +00:00")
+    assert(sched.next_n(start, 0).length == 0)
+
+    let prev2 = sched.prev_n(next3[2], 2)
+    assert(prev2.length == 2)
+    assert(show(prev2[0]) == "2026-10-04 09:30:00 +00:00")
+    assert(show(prev2[1]) == "2026-10-04 09:15:00 +00:00")
+    assert(sched.prev_n(start, 0).length == 0)
+
+    // Truncated near year limit
+    let y26 = cron.parse("0 0 12 1 1 * 2026") !!
+    assert(y26.next_n(time.DateTime.new(2025, 1, 1) !!, 5).length == 1)
+
+    // until_next / until_next_unix
+    let mid = time.DateTime.from_iso8601("2026-10-04T09:10:00.250000Z") !!
+    let dur = sched.until_next(mid) ?? panic("no dur")
+    assert(dur == time.Duration.of_us(299_750_000))
+    assert((sched.until_next_unix(start.unix_seconds()) ?? 0) == 900)
+    assert(!isset(y26.until_next(time.DateTime.new(2027, 1, 1) !!)))
+    assert(!isset(y26.until_next_unix((time.DateTime.new(2027, 1, 1) !!).unix_seconds())))
+
+    // is_due / is_due_unix
+    let t0900 = time.DateTime.from_iso8601("2026-10-04T09:00:00Z") !!
+    let t0905 = time.DateTime.from_iso8601("2026-10-04T09:05:00Z") !!
+    let t0915 = time.DateTime.from_iso8601("2026-10-04T09:15:00Z") !!
+    let t0920 = time.DateTime.from_iso8601("2026-10-04T09:20:00Z") !!
+    assert(sched.is_due(t0900))
+    assert(!sched.is_due(t0905))
+    assert(!sched.is_due(t0905, t0900))
+    assert(sched.is_due(t0915, t0905))
+    assert(sched.is_due(t0920, t0905))
+    assert(!sched.is_due(t0905, t0920))
+    assert(sched.is_due_unix(t0900.unix_seconds()))
+    assert(!sched.is_due_unix(t0905.unix_seconds()))
+    assert(sched.is_due_unix(t0920.unix_seconds(), t0905.unix_seconds()))
+    assert(!sched.is_due_unix(t0905.unix_seconds(), t0920.unix_seconds()))
+
+    // DST fall-back: is_due respects deduplication (pass 1 true, pass 2 false for non-hourly)
+    let ams = time.zone("Europe/Amsterdam") !!
+    let night = cron.parse("30 2 * * *") !!
+    let hourly = cron.parse("*/30 * * * *") !!
+    let pass1 = (time.DateTime.from_iso8601("2026-10-25T00:30:00Z") !!).in_zone(ams) !!
+    let pass2 = (time.DateTime.from_iso8601("2026-10-25T01:30:00Z") !!).in_zone(ams) !!
+    assert(night.is_due(pass1))
+    assert(!night.is_due(pass2))
+    assert(hourly.is_due(pass1))
+    assert(hourly.is_due(pass2))
+
+    // each_between_unix and count_between_unix
+    let from_s = t0900.unix_seconds()
+    let to_s = (time.DateTime.from_iso8601("2026-10-04T10:30:00Z") !!).unix_seconds()
+    let expected_cnt = sched.count_between_unix(from_s, to_s)
+    assert(expected_cnt == 7)
+    let collected = Array[int]{}
+    let visited = sched.each_between_unix(from_s, to_s, fn(ts: int) bool {
+        collected.append(ts)
+        return true
+    })
+    assert(visited == 7 && collected.length == 7)
+    assert(collected[0] == from_s && collected[6] == to_s)
+
+    // Early termination when visit returns false
+    let early_list = Array[int]{}
+    let early = sched.each_between_unix(from_s, to_s, fn(ts: int) bool {
+        early_list.append(ts)
+        return early_list.length < 3
+    })
+    assert(early == 3 && early_list.length == 3)
+}
+
+test "canonical, canonical_into, describe and describe_into" {
+    // Canonical round-trip across diverse expressions
+    let cases = Array[String]{
+        "* * * * *",
+        "@hourly",
+        "@daily",
+        "@weekly",
+        "@monthly",
+        "@yearly",
+        "*/15 9-17 * * MON-FRI",
+        "0,15,30,45 * * * *",
+        "*/10 * * * * *",
+        "10,20,30 0 1,15,L,L-3,15W,LW * *",
+        "0 0 13 * FRI",
+        "0 0 */2 * MON",
+        "0 0 */2,4 * MON",
+        "0 0 1 * */2",
+        "0 0 1-31 * 1",
+        "0 0 * * 0-6",
+        "0 0 * * 1#1,5L",
+        "0 22-2 * NOV-FEB FRI-MON",
+        "0 0 12 1 1 ? 2026",
+        "0 30 9 * * MON-FRI 2026-2030",
+        "0 0 0 29 2 * 2024-2040/4",
+        "@every 5m",
+        "@every 1h30m15s",
+        "CRON_TZ=Europe/Amsterdam 30 9 * * MON-FRI",
+        "TZ=America/New_York @every 30m",
+        "CRON_TZ=Asia/Tokyo 0 0 12 1 1 * 2026-2028"
+    }
+    each cases as expr {
+        let orig = cron.parse(expr) !!
+        let canon = orig.canonical()
+        let reparsed = cron.parse(canon) ! panic("canonical failed to reparse: " + canon + " from " + expr + ": " + E.message)
+        assert(orig == reparsed)
+        // Idempotent canonical form
+        assert(reparsed.canonical() == canon)
+
+        // canonical_into matches canonical on both ByteBuffer and generic io.Writer
+        let cap = CaptureWriter {}
+        let n = orig.canonical_into(cap) !!
+        assert(n == canon.length)
+        assert(cap.text() == canon)
+    }
+
+    // Specific canonical normalizations
+    assert((cron.parse("@hourly") !!).canonical() == "0 * * * *")
+    assert((cron.parse("@daily") !!).canonical() == "0 0 * * *")
+    assert((cron.parse("0,15,30,45 * * * *") !!).canonical() == "*/15 * * * *")
+    assert((cron.parse("0 0 9 * * 1,2,3,4,5") !!).canonical() == "0 9 * * 1-5")
+    assert((cron.parse("@every 300s") !!).canonical() == "@every 5m")
+    assert((cron.parse("TZ=UTC 0 9 * * *") !!).canonical() == "CRON_TZ=UTC 0 9 * * *")
+
+    // Human-readable describe() checks
+    assert(check((cron.parse("* * * * *") !!).describe(), "Every minute"))
+    assert(check((cron.parse("* * * * * *") !!).describe(), "Every second"))
+    assert(check((cron.parse("*/5 * * * *") !!).describe(), "Every 5 minutes"))
+    assert(check((cron.parse("*/10 * * * * *") !!).describe(), "Every 10 seconds"))
+    assert(check((cron.parse("@hourly") !!).describe(), "Every hour"))
+    assert(check((cron.parse("0 */2 * * *") !!).describe(), "Every 2 hours"))
+    assert(check((cron.parse("30 9 * * *") !!).describe(), "At 09:30"))
+    assert(check((cron.parse("15 30 9 * * *") !!).describe(), "At 09:30:15"))
+    assert(check((cron.parse("30 9 * * MON-FRI") !!).describe(), "At 09:30, Monday through Friday"))
+    assert(check((cron.parse("0 0 1 * *") !!).describe(), "At 00:00, on day 1 of the month"))
+    assert(check((cron.parse("0 0 L * *") !!).describe(), "At 00:00, on the last day of the month"))
+    assert(check((cron.parse("0 0 L-3 * *") !!).describe(), "At 00:00, 3 days before the last day of the month"))
+    assert(check((cron.parse("0 0 LW * *") !!).describe(), "At 00:00, on the last weekday of the month"))
+    assert(check((cron.parse("0 0 15W * *") !!).describe(), "At 00:00, on the weekday nearest day 15 of the month"))
+    assert(check((cron.parse("0 0 * * 5L") !!).describe(), "At 00:00, on the last Friday of the month"))
+    assert(check((cron.parse("0 0 * * MON#2") !!).describe(), "At 00:00, on the 2nd Monday of the month"))
+    assert(check((cron.parse("0 0 13 * FRI") !!).describe(), "At 00:00, on day 13 of the month, or on Friday"))
+    assert(check((cron.parse("0 0 */2 * MON") !!).describe(), "At 00:00, every 2 days, and on Monday"))
+    assert(check((cron.parse("*/15 9-17 * * MON-FRI") !!).describe(), "Every 15 minutes, between 09:00 and 17:59, Monday through Friday"))
+    assert(check((cron.parse("0 0 1 JAN,JUL *") !!).describe(), "At 00:00, on day 1 of the month, in January and July"))
+    assert(check((cron.parse("0 0 12 1 1 ? 2026") !!).describe(), "At 12:00, on day 1 of the month, only in January, in 2026"))
+    assert(check((cron.parse("CRON_TZ=Europe/Amsterdam 30 9 * * MON-FRI") !!).describe(), "At 09:30, Monday through Friday, in Europe/Amsterdam"))
+    assert(check((cron.parse("@every 1s") !!).describe(), "Every second"))
+    assert(check((cron.parse("@every 5m") !!).describe(), "Every 5 minutes"))
+    assert(check((cron.parse("@every 1h30m") !!).describe(), "Every 1 hour and 30 minutes"))
+    assert(check((cron.parse("CRON_TZ=UTC @every 2d") !!).describe(), "Every 2 days, in UTC"))
+
+    // describe_into matches describe on generic io.Writer
+    let desc_sched = cron.parse("CRON_TZ=Europe/Amsterdam */15 9-17 * * MON-FRI") !!
+    let cap = CaptureWriter {}
+    let dn = desc_sched.describe_into(cap) !!
+    let desc = desc_sched.describe()
+    assert(dn == desc.length)
+    assert(cap.text() == desc)
+    assert(cap.writes == 1)
+}
