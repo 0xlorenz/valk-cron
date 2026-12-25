@@ -1,3 +1,4 @@
-# GitHub has no Valk grammar; Rust's is the closest. Not detectable, so the
-# repository's language statistics do not count Valk sources as Rust
-*.valk linguist-language=Rust linguist-detectable=false
+# GitHub has no Valk grammar; V's TextMate grammar handles Valk syntax and
+# multi-line strings cleanly without Rust's tree-sitter quote desyncs.
+# Not detectable, so repository language statistics stay accurate.
+*.valk linguist-language=V linguist-detectable=false

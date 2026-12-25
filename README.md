@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-cron
 
 ## Quick start
 
-```rust
+```v
 use cron
 use valk.time
 
@@ -37,7 +37,7 @@ each schedule.upcoming(now) as at, i {
 
 Run recurring jobs in coroutines with `cron.Scheduler`:
 
-```rust
+```v
 use cron
 use valk.signal
 use valk.sync
