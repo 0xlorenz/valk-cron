@@ -2,7 +2,7 @@
 
 Fast cron expressions and a coroutine job scheduler in pure Valk — DST-aware time zones, human-readable descriptions, and zero-allocation Unix timestamp APIs.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
